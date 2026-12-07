@@ -1,0 +1,29 @@
+backend: gofilefree
+name: Gofile (free)
+tier: Tier 4
+maintainers: External
+features_score: 3
+integration_tests: Passing
+data_integrity: Hash
+performance: Medium
+adoption: New
+docs: Full
+security: High
+virtual: false
+remote: 'TestGoFileFree:'
+features:
+- About
+- CanHaveEmptyDirectories
+- DirCacheFlush
+- DirModTimeUpdatesOnWrite
+- DirSetModTime
+- DuplicateFiles
+- Move
+- Purge
+- PutStream
+- PutUnchecked
+- ReadMimeType
+- WriteDirSetModTime
+hashes:
+- md5
+precision: 1000000000

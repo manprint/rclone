@@ -11,8 +11,8 @@ platform.
 
 The [gofile](/gofile/) backend needs a Premium account as Gofile only
 allows Premium accounts to list folders through its API. The
-`gofilefree` backend works with any account, including free and guest
-accounts, by listing folders the way the Gofile web site does.
+`gofilefree` backend works with accounts without Premium by listing
+folders the way the Gofile web site does.
 
 **Please read [How it works](#how-it-works) and
 [Limitations](#limitations) before using this backend.** It relies on
@@ -101,8 +101,9 @@ rotates regularly.
 This backend downloads that script and runs it in a JavaScript
 sandbox to compute the token. The sandbox has no access to the network
 or the file system. The script is downloaded again every hour, and is
-never used once it is older than 6 hours, as Gofile may ban the IP
-address of clients using retired secrets.
+never used once it is older than 6 hours (counting the time the
+computer was asleep), as Gofile may ban the IP address of clients using
+retired secrets.
 
 The token is computed from the user agent, so this backend always uses
 the one set with `--gofilefree-user-agent`, which defaults to that of a
@@ -131,11 +132,14 @@ To stay clear of them:
   into a folder doesn't list it again for each file. Changes made
   outside rclone (for example on the web site) show up in listings once
   the cached listing expires. Looking up a single file or directory
-  which isn't in a listing fetched more than 10 seconds ago reads the
-  listing again, so a file added outside rclone isn't duplicated by an
-  upload with the same name. The cache time can be changed with
+  which isn't in a listing fetched more than 10 seconds ago (for each
+  call the listing took) reads the listing again, so a file added
+  outside rclone isn't duplicated by an upload with the same name.
+  Removing a directory always reads its listing again to check it is
+  empty. The cache time can be changed with
   `--gofilefree-listing-cache-time`.
-- Only the request parameters the web site uses are sent when listing.
+- Listings are made with the same request parameters as the web site,
+  which lists 100 items in each call without Premium.
 
 If the limit is exceeded anyway, rclone pauses API calls for a minute
 and then makes them less often for a while.

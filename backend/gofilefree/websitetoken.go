@@ -91,7 +91,7 @@ func (s *websiteTokenSigner) token(ctx context.Context, client *http.Client, use
 		return "", s.rejected
 	}
 	now := s.now()
-	age := now.Sub(s.fetched)
+	age := elapsed(now, s.fetched)
 	usable := s.generate != nil && age <= wtMaxScriptAge
 	if !usable {
 		s.generate = nil
@@ -102,8 +102,13 @@ func (s *websiteTokenSigner) token(ctx context.Context, client *http.Client, use
 			retryAfter = wtRetryFetchNoScript
 		}
 		if s.fetchErr == nil || now.Sub(s.lastFetch) >= retryAfter {
+			err := s.load(ctx, client)
+			if err != nil && ctx.Err() != nil {
+				// Only this caller gave up, so the next one tries again
+				return "", err
+			}
 			s.lastFetch = now
-			s.fetchErr = s.load(ctx, client)
+			s.fetchErr = err
 			if s.fetchErr != nil && usable {
 				fs.Logf(nil, "gofilefree: failed to refresh website token script, using the one fetched %v ago: %v", age.Truncate(time.Second), s.fetchErr)
 			}
@@ -113,6 +118,15 @@ func (s *websiteTokenSigner) token(ctx context.Context, client *http.Client, use
 		}
 	}
 	return s.run(userAgent, accountToken)
+}
+
+// elapsed returns the time from then to now.
+//
+// The monotonic clock doesn't count the time the system was suspended on
+// some systems, so the wall clock is used too, as the Gofile web client
+// does, to make sure an old script is never taken for a recent one.
+func elapsed(now, then time.Time) time.Duration {
+	return max(now.Sub(then), now.Round(0).Sub(then.Round(0)))
 }
 
 // reject stops the signer issuing any more tokens.

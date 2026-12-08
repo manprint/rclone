@@ -81,6 +81,15 @@ func TestThrottleRateLimited(t *testing.T) {
 	assert.ErrorIs(t, th.wait(ctx), context.DeadlineExceeded)
 }
 
+func TestThrottleMinIntervalAboveMax(t *testing.T) {
+	th := &throttle{}
+	th.setMinInterval(2 * throttleMaxInterval)
+	th.done(true)
+	assert.Equal(t, 2*throttleMaxInterval, th.interval, "should never go below the minimum")
+	th.done(false)
+	assert.Equal(t, 2*throttleMaxInterval, th.interval)
+}
+
 func TestThrottleZeroInterval(t *testing.T) {
 	th := &throttle{}
 	th.done(true)

@@ -40,6 +40,7 @@ type listingEntry struct {
 	fetched time.Time
 	expires time.Time
 	parent  string // ID of the parent folder
+	pages   int    // number of API calls the listing took
 	items   []api.Item
 }
 
@@ -87,11 +88,12 @@ func (c *listingCache) changed() {
 	clear(c.dirGen)
 }
 
-// put caches the listing of dirID, whose parent is parentID, for ttl.
+// put caches the listing of dirID, whose parent is parentID, fetched
+// with pages API calls, for ttl.
 //
 // The listing isn't cached if anything changed since gen was read as
 // it may not include the change.
-func (c *listingCache) put(dirID, parentID string, items []api.Item, ttl time.Duration, gen listingGen) {
+func (c *listingCache) put(dirID, parentID string, items []api.Item, pages int, ttl time.Duration, gen listingGen) {
 	if ttl <= 0 {
 		return
 	}
@@ -119,20 +121,21 @@ func (c *listingCache) put(dirID, parentID string, items []api.Item, ttl time.Du
 		fetched: now,
 		expires: now.Add(ttl),
 		parent:  parentID,
+		pages:   pages,
 		items:   append([]api.Item(nil), items...),
 	}
 }
 
-// age returns how long ago the cached listing of dirID was fetched, or
-// false if it isn't cached.
-func (c *listingCache) age(dirID string) (time.Duration, bool) {
+// recheckDue reports whether the listing of dirID is cached and was
+// fetched more than perPage for each of its pages ago.
+func (c *listingCache) recheckDue(dirID string, perPage time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[dirID]
 	if !ok {
-		return 0, false
+		return false
 	}
-	return c.now().Sub(entry.fetched), true
+	return c.now().Sub(entry.fetched) > perPage*time.Duration(max(entry.pages, 1))
 }
 
 // drop removes the cached listing of dirID.
@@ -146,7 +149,8 @@ func (c *listingCache) drop(dirID string) {
 // add adds item to the cached listing of its parent folder dirID, if cached.
 //
 // Gofile sets the modification time of dirID to the creation time of
-// item, so that is updated in the cached listing of the parent of dirID.
+// item, so that and the number of children of dirID are updated in the
+// cached listing of the parent of dirID.
 func (c *listingCache) add(dirID string, item *api.Item) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -156,13 +160,15 @@ func (c *listingCache) add(dirID string, item *api.Item) {
 		newItem.Children = nil
 		entry.items = append(entry.items, newItem)
 	}
-	if item.CreateTime == 0 {
-		return
-	}
 	for _, entry := range c.entries {
 		for i := range entry.items {
-			if entry.items[i].ID == dirID && entry.items[i].ModTime < item.CreateTime {
-				entry.items[i].ModTime = item.CreateTime
+			dir := &entry.items[i]
+			if dir.ID != dirID {
+				continue
+			}
+			dir.ChildrenCount++
+			if dir.ModTime < item.CreateTime {
+				dir.ModTime = item.CreateTime
 			}
 		}
 	}
@@ -184,10 +190,18 @@ func (c *listingCache) update(id string, fn func(item *api.Item)) {
 
 // remove removes the items with ID id from all the cached listings, and
 // the listings of id and its subfolders if it is a folder.
+//
+// Gofile sets the modification time of the parent of id to the time of
+// removal, which isn't known, so the listings showing the parent are
+// removed too.
 func (c *listingCache) remove(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.changed()
+	parents := map[string]bool{}
+	if entry, ok := c.entries[id]; ok && entry.parent != "" {
+		parents[entry.parent] = true
+	}
 	removed := map[string]bool{id: true}
 	for found := true; found; {
 		found = false
@@ -199,14 +213,24 @@ func (c *listingCache) remove(id string) {
 			}
 		}
 	}
-	for _, entry := range c.entries {
+	for dirID, entry := range c.entries {
 		items := entry.items[:0]
 		for _, item := range entry.items {
-			if item.ID != id {
+			if item.ID == id {
+				parents[dirID] = true
+			} else {
 				items = append(items, item)
 			}
 		}
 		entry.items = items
+	}
+	for dirID, entry := range c.entries {
+		for _, item := range entry.items {
+			if parents[item.ID] {
+				delete(c.entries, dirID)
+				break
+			}
+		}
 	}
 }
 

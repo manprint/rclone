@@ -21,4 +21,3 @@ __pycache__
 resource_windows_*.syso
 .devcontainer
 /cmd/bisync/testdata/bisync_vscode_debuggers_launch.json
-/token_test_gofile.txt

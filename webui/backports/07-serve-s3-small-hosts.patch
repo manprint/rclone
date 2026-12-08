@@ -1,4 +1,4 @@
-From 0344686c5d64affabe08b75953863d45404718f6 Mon Sep 17 00:00:00 2001
+From 1cfde1563ad37a6162855c177a67ae68320bb67d Mon Sep 17 00:00:00 2001
 From: Fabio <fabio@git.it>
 Date: Sat, 7 Nov 2026 13:39:32 +0100
 Subject: [PATCH] serve s3: use less memory and CPU with big objects on small
@@ -21,14 +21,14 @@ before completing an upload (cmd/serve/s3/multipart.go close(ctx)).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- cmd/serve/s3/backend.go        | 151 +++++++++++++++++++++---
- cmd/serve/s3/backend_test.go   | 208 +++++++++++++++++++++++++++++++++
+ cmd/serve/s3/backend.go        | 151 ++++++++++++++++++++---
+ cmd/serve/s3/backend_test.go   | 219 +++++++++++++++++++++++++++++++++
  cmd/serve/s3/multipart.go      |  37 +++++-
- cmd/serve/s3/multipart_test.go | 165 +++++++++++++++++++++++++-
+ cmd/serve/s3/multipart_test.go | 165 ++++++++++++++++++++++++-
  cmd/serve/s3/s3.go             |   5 +
  cmd/serve/s3/serve_s3.md       |  29 ++++-
  cmd/serve/s3/server.go         |   9 ++
- 7 files changed, 579 insertions(+), 25 deletions(-)
+ 7 files changed, 590 insertions(+), 25 deletions(-)
 
 diff --git a/cmd/serve/s3/backend.go b/cmd/serve/s3/backend.go
 index 2c1e6baa9..f3525f927 100644
@@ -292,7 +292,7 @@ index 2c1e6baa9..f3525f927 100644
 +	}
 +}
 diff --git a/cmd/serve/s3/backend_test.go b/cmd/serve/s3/backend_test.go
-index 0aea5638e..027194784 100644
+index 0aea5638e..e8f197365 100644
 --- a/cmd/serve/s3/backend_test.go
 +++ b/cmd/serve/s3/backend_test.go
 @@ -5,9 +5,12 @@ import (
@@ -437,7 +437,7 @@ index 0aea5638e..027194784 100644
  // TestCopyObjectMetadata checks a copy gets exactly the metadata given,
  // as worked out by gofakes3 from the metadata directive, and keeps the
  // source's modification time without adding it to the metadata.
-@@ -480,6 +598,96 @@ func TestFileDirConflicts(t *testing.T) {
+@@ -480,6 +598,107 @@ func TestFileDirConflicts(t *testing.T) {
  	}
  }
  
@@ -522,9 +522,20 @@ index 0aea5638e..027194784 100644
 +	old := time.Now().Add(-2 * time.Hour)
 +	require.NoError(t, os.Chtimes(stale, old, old))
 +
-+	newMultipartTestServerOpt(t, dir, false, func(opt *Options) {
-+		opt.TempObjectExpiry = fs.Duration(time.Hour)
-+	})
++	ctx := context.Background()
++	f, err := fs.NewFs(ctx, dir)
++	require.NoError(t, err)
++	opt := Opt
++	opt.HTTP.ListenAddr = []string{endpoint}
++	opt.TempObjectExpiry = fs.Duration(time.Hour)
++	w, err := newServer(ctx, f, &opt, &vfscommon.Opt, &proxy.Opt)
++	require.NoError(t, err)
++	// Started here rather than with w.Serve in a goroutine: no request
++	// shows the server is up before it is shut down, so Shutdown could
++	// otherwise run while Serve is still starting
++	w.server.Serve()
++	t.Cleanup(func() { _ = w.Shutdown() })
++
 +	assert.Eventually(t, func() bool {
 +		_, err := os.Stat(stale)
 +		return os.IsNotExist(err)

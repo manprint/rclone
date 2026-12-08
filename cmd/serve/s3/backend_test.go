@@ -678,9 +678,20 @@ func TestTempObjectExpiry(t *testing.T) {
 	old := time.Now().Add(-2 * time.Hour)
 	require.NoError(t, os.Chtimes(stale, old, old))
 
-	newMultipartTestServerOpt(t, dir, false, func(opt *Options) {
-		opt.TempObjectExpiry = fs.Duration(time.Hour)
-	})
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, dir)
+	require.NoError(t, err)
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{endpoint}
+	opt.TempObjectExpiry = fs.Duration(time.Hour)
+	w, err := newServer(ctx, f, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	// Started here rather than with w.Serve in a goroutine: no request
+	// shows the server is up before it is shut down, so Shutdown could
+	// otherwise run while Serve is still starting
+	w.server.Serve()
+	t.Cleanup(func() { _ = w.Shutdown() })
+
 	assert.Eventually(t, func() bool {
 		_, err := os.Stat(stale)
 		return os.IsNotExist(err)

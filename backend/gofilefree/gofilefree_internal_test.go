@@ -83,10 +83,32 @@ func (f *Fs) internalTestLookupRecheck(t *testing.T) {
 	assert.Equal(t, o.id, found.(*Object).id)
 }
 
+// Removing a directory doesn't trust a cached listing to check it is empty
+func (f *Fs) internalTestRmdirAddedOutside(t *testing.T) {
+	ctx := context.Background()
+	const dir = "rmdir-outside"
+	require.NoError(t, f.Mkdir(ctx, dir))
+	defer func() {
+		require.NoError(t, f.Purge(ctx, dir))
+	}()
+	entries, err := f.List(ctx, dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	o := f.putUnchecked(ctx, t, dir+"/file.txt", "outside")
+	// Pretend the file was added after the listing was cached
+	listings.remove(o.id)
+	entries, err = f.List(ctx, dir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "the cached listing should be used")
+
+	assert.ErrorIs(t, f.Rmdir(ctx, dir), fs.ErrorDirectoryNotEmpty)
+}
+
 // InternalTest runs the internal tests
 func (f *Fs) InternalTest(t *testing.T) {
 	t.Run("RemoveReplaced", f.internalTestRemoveReplaced)
 	t.Run("LookupRecheck", f.internalTestLookupRecheck)
+	t.Run("RmdirAddedOutside", f.internalTestRmdirAddedOutside)
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)

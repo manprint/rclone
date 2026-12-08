@@ -15,7 +15,7 @@ const (
 	// is exceeded and retrying sooner doesn't help.
 	throttlePause = 65 * time.Second
 	// throttleMaxInterval is the most the interval between calls grows to
-	// after rate limit errors.
+	// after rate limit errors, unless the configured minimum is bigger.
 	throttleMaxInterval = 10 * time.Second
 	// throttleDecay is the fraction of the extra interval kept after each
 	// successful call.
@@ -91,6 +91,6 @@ func (t *throttle) done(rateLimited bool) {
 		return
 	}
 	t.blockedUntil = now.Add(throttlePause)
-	t.interval = min(max(2*t.interval, time.Second), throttleMaxInterval)
+	t.interval = max(min(max(2*t.interval, time.Second), throttleMaxInterval), t.minInterval)
 	fs.Logf(nil, "gofilefree: rate limited by Gofile, pausing API calls for %v then making them at most every %v", throttlePause, t.interval)
 }

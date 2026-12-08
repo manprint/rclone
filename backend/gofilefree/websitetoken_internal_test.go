@@ -121,6 +121,31 @@ func TestWebsiteTokenSigner(t *testing.T) {
 	assert.Equal(t, int32(6), srv.fetches.Load())
 }
 
+func TestWebsiteTokenSignerCancelled(t *testing.T) {
+	srv := newFakeServer(t)
+	s, now := newTestSigner(srv.URL)
+
+	// A caller giving up while fetching the script doesn't count as a
+	// failed fetch, so the next caller fetches it straight away
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := s.token(ctx, srv.Client(), "test-agent", "account-token")
+	assert.ErrorIs(t, err, context.Canceled)
+	*now = now.Add(time.Second)
+	token, err := s.token(context.Background(), srv.Client(), "test-agent", "account-token")
+	require.NoError(t, err)
+	assert.Equal(t, tokenGood, token)
+}
+
+func TestElapsed(t *testing.T) {
+	then := time.Now()
+	now := then.Add(time.Hour)
+	assert.Equal(t, time.Hour, elapsed(now, then))
+	// Without monotonic clock readings the wall clock is used
+	assert.Equal(t, 2*time.Hour, elapsed(then.Round(0).Add(2*time.Hour), then.Round(0)))
+	assert.Equal(t, 2*time.Hour, elapsed(then.Add(2*time.Hour).Round(0), then))
+}
+
 func TestWebsiteTokenSignerReject(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeServer(t)

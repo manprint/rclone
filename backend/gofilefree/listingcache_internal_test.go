@@ -30,7 +30,7 @@ func TestListingCacheGetPut(t *testing.T) {
 	_, ok := c.get("dir")
 	assert.False(t, ok)
 
-	c.put("dir", "parent", []api.Item{{ID: "1", Name: "one"}}, time.Minute, c.generation("dir"))
+	c.put("dir", "parent", []api.Item{{ID: "1", Name: "one"}}, 1, time.Minute, c.generation("dir"))
 	items, ok := c.get("dir")
 	require.True(t, ok)
 	assert.Equal(t, []string{"one"}, names(items))
@@ -46,7 +46,7 @@ func TestListingCacheGetPut(t *testing.T) {
 	assert.False(t, ok)
 
 	// A zero ttl disables the cache
-	c.put("dir", "parent", []api.Item{{ID: "1"}}, 0, c.generation("dir"))
+	c.put("dir", "parent", []api.Item{{ID: "1"}}, 1, 0, c.generation("dir"))
 	_, ok = c.get("dir")
 	assert.False(t, ok)
 }
@@ -57,14 +57,14 @@ func TestListingCacheGeneration(t *testing.T) {
 	// A change to the folder while fetching stops it being cached
 	gen := c.generation("dir")
 	c.add("dir", &api.Item{ID: "1"})
-	c.put("dir", "", nil, time.Minute, gen)
+	c.put("dir", "", nil, 1, time.Minute, gen)
 	_, ok := c.get("dir")
 	assert.False(t, ok)
 
 	// but a change to another folder doesn't
 	gen = c.generation("dir")
 	c.add("other", &api.Item{ID: "1"})
-	c.put("dir", "", nil, time.Minute, gen)
+	c.put("dir", "", nil, 1, time.Minute, gen)
 	_, ok = c.get("dir")
 	assert.True(t, ok)
 
@@ -77,7 +77,7 @@ func TestListingCacheGeneration(t *testing.T) {
 		c.flush()
 		gen = c.generation("dir")
 		change()
-		c.put("dir", "", nil, time.Minute, gen)
+		c.put("dir", "", nil, 1, time.Minute, gen)
 		_, ok = c.get("dir")
 		assert.False(t, ok)
 	}
@@ -85,10 +85,10 @@ func TestListingCacheGeneration(t *testing.T) {
 
 func TestListingCacheChanges(t *testing.T) {
 	c, _ := newTestListingCache()
-	c.put("root", "", []api.Item{{ID: "a", Name: "a", Type: api.ItemTypeFolder}, {ID: "f1", Name: "f1"}}, time.Minute, c.generation("root"))
-	c.put("a", "root", []api.Item{{ID: "b", Name: "b", Type: api.ItemTypeFolder}}, time.Minute, c.generation("a"))
-	c.put("b", "a", []api.Item{{ID: "f2", Name: "f2"}}, time.Minute, c.generation("b"))
-	c.put("other", "root2", []api.Item{{ID: "f3", Name: "f3"}}, time.Minute, c.generation("other"))
+	c.put("root", "", []api.Item{{ID: "a", Name: "a", Type: api.ItemTypeFolder}, {ID: "f1", Name: "f1"}}, 1, time.Minute, c.generation("root"))
+	c.put("a", "root", []api.Item{{ID: "b", Name: "b", Type: api.ItemTypeFolder}}, 1, time.Minute, c.generation("a"))
+	c.put("b", "a", []api.Item{{ID: "f2", Name: "f2"}}, 1, time.Minute, c.generation("b"))
+	c.put("other", "root2", []api.Item{{ID: "f3", Name: "f3"}}, 1, time.Minute, c.generation("other"))
 
 	// add only changes cached listings
 	c.add("root", &api.Item{ID: "f4", Name: "f4", Children: map[string]*api.Item{"x": nil}})
@@ -99,13 +99,24 @@ func TestListingCacheChanges(t *testing.T) {
 	_, ok := c.get("notcached")
 	assert.False(t, ok)
 
-	// Adding to a folder updates its modification time in its parent
+	// Adding to a folder updates its modification time and number of
+	// children in its parent
 	c.add("a", &api.Item{ID: "f6", Name: "f6", CreateTime: 100})
 	c.add("a", &api.Item{ID: "f7", Name: "f7", CreateTime: 50})
 	items, _ = c.get("root")
 	assert.Equal(t, int64(100), items[0].ModTime)
+	assert.Equal(t, 2, items[0].ChildrenCount)
 	items, _ = c.get("a")
 	assert.Equal(t, []string{"b", "f6", "f7"}, names(items))
+
+	// Removing from a folder removes the listings showing the folder, as
+	// its modification time changed
+	c.remove("f7")
+	_, ok = c.get("root")
+	assert.False(t, ok)
+	items, _ = c.get("a")
+	assert.Equal(t, []string{"b", "f6"}, names(items))
+	c.put("root", "", []api.Item{{ID: "a", Name: "a", Type: api.ItemTypeFolder}, {ID: "f1", Name: "f1"}, {ID: "f4", Name: "f4"}}, 1, time.Minute, c.generation("root"))
 
 	c.update("f1", func(item *api.Item) { item.Name = "renamed" })
 	items, _ = c.get("root")
@@ -115,7 +126,9 @@ func TestListingCacheChanges(t *testing.T) {
 	items, _ = c.get("root")
 	assert.Equal(t, []string{"a", "renamed"}, names(items))
 
-	// Removing a folder removes its listing and the listings of its subfolders
+	// Removing a folder removes its listing and the listings of its
+	// subfolders, and of folders showing its parent
+	c.put("up", "", []api.Item{{ID: "root", Name: "root", Type: api.ItemTypeFolder}}, 1, time.Minute, c.generation("up"))
 	c.remove("a")
 	items, _ = c.get("root")
 	assert.Equal(t, []string{"renamed"}, names(items))
@@ -123,6 +136,8 @@ func TestListingCacheChanges(t *testing.T) {
 		_, ok = c.get(dirID)
 		assert.False(t, ok, dirID)
 	}
+	_, ok = c.get("up")
+	assert.False(t, ok)
 	_, ok = c.get("other")
 	assert.True(t, ok)
 
@@ -135,31 +150,35 @@ func TestListingCacheMaxEntries(t *testing.T) {
 	c, _ := newTestListingCache()
 	for i := range listingCacheMaxEntries + 10 {
 		dirID := fmt.Sprint(i)
-		c.put(dirID, "", nil, time.Minute, c.generation(dirID))
+		c.put(dirID, "", nil, 1, time.Minute, c.generation(dirID))
 	}
 	assert.Equal(t, listingCacheMaxEntries, len(c.entries))
 	_, ok := c.get(fmt.Sprint(listingCacheMaxEntries + 9))
 	assert.True(t, ok, "newest entry should be cached")
 }
 
-func TestListingCacheAgeDrop(t *testing.T) {
+func TestListingCacheRecheckDrop(t *testing.T) {
 	c, now := newTestListingCache()
-	_, ok := c.age("dir")
-	assert.False(t, ok)
+	assert.False(t, c.recheckDue("dir", time.Second))
 
-	c.put("dir", "", []api.Item{{ID: "1"}}, time.Minute, c.generation("dir"))
-	*now = now.Add(15 * time.Second)
+	c.put("dir", "", []api.Item{{ID: "1"}}, 1, time.Minute, c.generation("dir"))
+	c.put("big", "", []api.Item{{ID: "1"}}, 3, time.Minute, c.generation("big"))
+	*now = now.Add(time.Second)
+	assert.False(t, c.recheckDue("dir", time.Second))
+	*now = now.Add(time.Second)
 	c.add("dir", &api.Item{ID: "2"}) // changes don't refresh the age
-	age, ok := c.age("dir")
-	require.True(t, ok)
-	assert.Equal(t, 15*time.Second, age)
+	assert.True(t, c.recheckDue("dir", time.Second))
+	// Listings which took more calls are rechecked less often
+	assert.False(t, c.recheckDue("big", time.Second))
+	*now = now.Add(2 * time.Second)
+	assert.True(t, c.recheckDue("big", time.Second))
 
 	// Dropping a listing stops a fetch in progress from caching it
 	gen := c.generation("dir")
 	c.drop("dir")
-	_, ok = c.get("dir")
+	_, ok := c.get("dir")
 	assert.False(t, ok)
-	c.put("dir", "", nil, time.Minute, gen)
+	c.put("dir", "", nil, 1, time.Minute, gen)
 	_, ok = c.get("dir")
 	assert.False(t, ok)
 }

@@ -41,10 +41,11 @@ const (
 	rootURL              = "https://api.gofile.io"
 	webOrigin            = "https://gofile.io"
 	defaultUserAgent     = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+	defaultListChunk     = 100 // the most the web client asks for without Premium
 	defaultPacerMinSleep = fs.Duration(2 * time.Second)
 	defaultListingCache  = fs.Duration(time.Minute)
-	// lookupRecheckAge is the age after which a cached listing which doesn't
-	// contain an item being looked up is fetched again.
+	// lookupRecheckAge is the age, for each page, after which a cached
+	// listing which doesn't contain an item being looked up is fetched again.
 	lookupRecheckAge = 10 * time.Second
 )
 
@@ -86,9 +87,14 @@ Leave this blank normally, rclone will fill it in automatically.
 			Advanced:  true,
 			Sensitive: true,
 		}, {
-			Name:     "list_chunk",
-			Help:     `Number of items to list in each call`,
-			Default:  1000,
+			Name: "list_chunk",
+			Help: `Number of items to list in each call
+
+The Gofile web site lists 100 items in each call for accounts without
+Premium, as bigger pages are a Premium feature. Bigger values are
+accepted at the moment but may be refused in future, which would stop
+listings for the rest of the run.`,
+			Default:  defaultListChunk,
 			Advanced: true,
 		}, {
 			Name: "user_agent",
@@ -122,8 +128,10 @@ listings are cached and kept up to date with the changes rclone makes.
 
 Changes made outside rclone show up in listings once the cached listing
 expires. Looking up a file or directory which isn't in a cached listing
-fetched more than 10 seconds ago reads the listing again, so files added
-outside rclone aren't duplicated.
+fetched more than 10 seconds ago (for each call the listing took) reads
+the listing again, so files added outside rclone aren't duplicated.
+Removing a directory always reads its listing again to check it is
+empty.
 
 Set to 0 to disable the cache.`,
 			Default:  defaultListingCache,
@@ -247,7 +255,7 @@ func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, err
 		return false, err
 	}
 	if isRateLimited(resp, err) {
-		// apiThrottle delays the retry
+		// API calls are delayed by apiThrottle
 		return true, err
 	}
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
@@ -388,6 +396,12 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 	if opt.AccessToken == "" {
 		return nil, errors.New("access_token not set")
+	}
+	if opt.UserAgent == "" {
+		return nil, errors.New("user_agent not set")
+	}
+	if opt.ListChunk < 1 {
+		return nil, errors.New("list_chunk must be at least 1")
 	}
 
 	root = parsePath(root)
@@ -616,16 +630,23 @@ type listAllFn func(*api.Item) bool
 //
 // The items returned are a copy which can be modified.
 func (f *Fs) fetchListing(ctx context.Context, dirID string) (items []api.Item, err error) {
-	if items, ok := listings.get(dirID); ok {
-		return items, nil
+	ttl := time.Duration(f.opt.ListingCacheTime)
+	if ttl > 0 {
+		if items, ok := listings.get(dirID); ok {
+			return items, nil
+		}
 	}
 	// Concurrent listings of the same folder share one set of API calls
-	shared, err, _ := listingGroup.Do(dirID, func() (any, error) {
+	results := listingGroup.DoChan(dirID, func() (any, error) {
+		// The listing carries on if the caller which started it gives up
+		// as other callers may be sharing it
+		ctx := context.WithoutCancel(ctx)
 		gen := listings.generation(dirID)
 		var items []api.Item
 		var parentID string
 		params := url.Values{}
-		for page := 1; ; page++ {
+		page := 1
+		for ; ; page++ {
 			params.Set("page", strconv.Itoa(page))
 			params.Set("pageSize", strconv.Itoa(f.opt.ListChunk))
 			var result api.Contents
@@ -641,13 +662,18 @@ func (f *Fs) fetchListing(ctx context.Context, dirID string) (items []api.Item, 
 				break
 			}
 		}
-		listings.put(dirID, parentID, items, time.Duration(f.opt.ListingCacheTime), gen)
+		listings.put(dirID, parentID, items, page, ttl, gen)
 		return items, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-results:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return append([]api.Item(nil), result.Val.([]api.Item)...), nil
 	}
-	return append([]api.Item(nil), shared.([]api.Item)...), nil
 }
 
 // Lists the directory required calling the user function on each item found
@@ -685,15 +711,16 @@ func (f *Fs) listAll(ctx context.Context, dirID string, directoriesOnly bool, fi
 
 // findInDir looks for an item in dirID with listAll.
 //
-// If it isn't found in a cached listing older than lookupRecheckAge, the
-// listing is fetched again, so items added outside rclone are found
-// before they are duplicated.
+// If it isn't found in a cached listing older than lookupRecheckAge for
+// each page, the listing is fetched again, so items added outside rclone
+// are found before they are duplicated. Big listings are rechecked less
+// often to limit the API calls they use.
 func (f *Fs) findInDir(ctx context.Context, dirID string, directoriesOnly bool, filesOnly bool, fn listAllFn) (found bool, err error) {
 	found, err = f.listAll(ctx, dirID, directoriesOnly, filesOnly, fn)
-	if found || err != nil {
+	if found || err != nil || f.opt.ListingCacheTime <= 0 {
 		return found, err
 	}
-	if age, ok := listings.age(dirID); ok && age > lookupRecheckAge {
+	if listings.recheckDue(dirID, lookupRecheckAge) {
 		listings.drop(dirID)
 		return f.listAll(ctx, dirID, directoriesOnly, filesOnly, fn)
 	}
@@ -860,6 +887,8 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 
 	// Check to see if there is contents in the directory
 	if check {
+		// Something may have been added outside rclone since it was cached
+		listings.drop(rootID)
 		found, err := f.listAll(ctx, rootID, false, false, func(item *api.Item) bool {
 			return true
 		})

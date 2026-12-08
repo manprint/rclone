@@ -7,6 +7,9 @@ pagina con navigazione, upload e download di file e cartelle, modifica dei file 
 spostamento, selezione multipla, link di download diretti, link pubblici, ricerca e un player audio e
 video che si riconnette da solo, con layout per desktop e per mobile.
 
+Aggiunge anche il backend `gofilefree`, che usa [Gofile](https://gofile.io) con gli account senza
+Premium (il backend `gofile` upstream elenca le cartelle solo con Premium): vedi [gofilefree.md](gofilefree.md).
+
 Tutto il resto di rclone è invariato: stessi comandi, stessi flag, stesso comportamento. I client WebDAV e
 la riga di comando (`curl`, `wget`, il backend `webdav` di rclone) ricevono le risposte upstream, e con
 `--webui=false` il server è identico a quello upstream. Fa eccezione solo `--webui-allow-delete=false`, una
@@ -34,6 +37,7 @@ https://github.com/manprint/rclone/releases; l'immagine dell'ultima release è
 | [serve-s3.md](serve-s3.md) | `serve s3` su host da 1 GB / 1 CPU con oggetti grandi: correzioni (backport `07-serve-s3-small-hosts`), flag consigliati per dimensione dei file, esempi dei client, backup in streaming con `rcat`, misure |
 | [serve-webdav.md](serve-webdav.md) | `serve webdav` su host da 1 GB / 1 CPU: timeout dei trasferimenti lunghi (backport `08-http-progress-timeouts`), `--disable-depth-infinity` e upload interrotti (backport `09-serve-webdav-small-hosts`, `11-vfs-failed-stream-uploads`), backup in streaming con `rcat`, flag consigliati, misure |
 | [serve-sftp.md](serve-sftp.md) | `serve sftp` su host da 1 GB / 1 CPU: dove va la CPU, flag del server e dei client (hash, cifrari, buffer), upload interrotti (backport `10-serve-sftp-dropped-uploads`, `11-vfs-failed-stream-uploads`), backup in streaming con `rcat`, misure |
+| [gofilefree.md](gofilefree.md) | Il backend `gofilefree` per Gofile senza Premium: configurazione, come funziona, limiti, manutenzione |
 | [build.md](build.md) | Build locale del binario e dell'immagine Docker (`build.sh`, `just`) |
 | [../docker-serve-webdav/](../docker-serve-webdav/README.md) | Docker compose pronto per `serve webdav`: `.env` con tutte le variabili, template di `rclone.conf`, guida |
 | [ci-e-release.md](ci-e-release.md) | CI del fork, binari, immagini, attivazione e procedura di release |
@@ -57,19 +61,25 @@ tutto ciò che è del fork sta in file e cartelle che upstream non ha.
 | `docker-serve-webdav/` | Docker compose, `.env` e template di `rclone.conf` per usare l'immagine con `serve webdav` |
 | `cmd/serve/webdav/webdav.go` | L'unico file upstream toccato dal codice del fork, oltre ai backport: tre righe aggiunte, marcate `// fork:webui`, nessuna riga cambiata |
 | `webui/backports/*.patch` | Le correzioni upstream portate nel fork prima che upstream le unisca (backport), una patch per correzione; i file upstream che toccano sono ammessi solo se coincidono con la patch |
+| `backend/gofilefree/` | Il backend `gofilefree` |
+| `backend/all/gofilefree.go` | La registrazione del backend, in un file nuovo invece che in `all.go` |
+| `docs/content/gofilefree.md`, `docs/data/backends/gofilefree.yaml` | La documentazione del backend in formato upstream e i suoi dati per `rclone` (senza lo yaml `fs.Register` segnala un errore interno) |
+| `go.mod`, `go.sum` | Solo righe aggiunte per le dipendenze del codice del fork (`github.com/dop251/goja` per `gofilefree`), nessuna riga upstream cambiata o tolta |
 
-Restano come upstream, tra gli altri, `go.mod` e `go.sum` (nessuna dipendenza nuova), `Makefile`,
-`Dockerfile`, `.gitattributes`, i workflow in `.github/workflows/` che non iniziano con `fork-`, il
-`README.md` e la cartella `docs/`.
+Restano come upstream, tra gli altri, `Makefile`, `Dockerfile`, `.gitattributes`, i workflow in
+`.github/workflows/` che non iniziano con `fork-`, il `README.md`, `backend/all/all.go` e la cartella
+`docs/` tranne i due file di `gofilefree`.
 
-`webui/scripts/check-footprint.sh` fallisce se il fork tocca un file fuori da questi percorsi, o se in
-`webdav.go` cambia o toglie righe o ne aggiunge più di tre. Lo eseguono `webui/scripts/sync-upstream.sh`
-dopo ogni merge e il job `webui` della CI a ogni push. L'unico conflitto possibile riguarda le tre righe di
-`webdav.go`, se upstream cambia proprio quelle: `rerere` ricorda la risoluzione (vedi
-[sviluppo.md](sviluppo.md#con-upstream-rclone)).
+`webui/scripts/check-footprint.sh` fallisce se il fork tocca un file fuori da questi percorsi, se in
+`webdav.go` cambia o toglie righe o ne aggiunge più di tre, o se in `go.mod` e `go.sum` cambia o toglie una
+riga upstream. Lo eseguono `webui/scripts/sync-upstream.sh` dopo ogni merge e il job `webui` della CI a ogni
+push. I conflitti possibili riguardano le tre righe di `webdav.go`, se upstream cambia proprio quelle
+(`rerere` ricorda la risoluzione), e le righe di `go.mod` e `go.sum` vicine a quelle aggiunte, se upstream
+cambia una dipendenza accanto: vedi [sviluppo.md](sviluppo.md#con-upstream-rclone).
 
-Le aggiunte future seguono la stessa regola: codice nuovo in `webui/` o in file nuovi `*_webui*.go`,
-documentazione e piani in `fork-doc/`, nessuna modifica ai file upstream.
+Le aggiunte future seguono la stessa regola: codice nuovo in `webui/`, in file nuovi `*_webui*.go` o in
+package nuovi come `backend/gofilefree/`, documentazione e piani in `fork-doc/`, nessuna modifica ai file
+upstream.
 
 L'unica eccezione sono i backport: PR upstream aperte (o patch proposte a upstream) che correggono
 `serve` e `mount`, portate nel fork con un commit ciascuna e registrate in `webui/backports/`. Il footprint

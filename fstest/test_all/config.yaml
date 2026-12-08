@@ -190,9 +190,6 @@ backends:
  - backend:  "gofile"
    remote:   "TestGoFile:"
    fastlist: true
- - backend:  "gofilefree"
-   remote:   "TestGoFileFree:"
-   fastlist: false
  - backend: "filen"
    remote:   "TestFilen:"
    fastlist: false

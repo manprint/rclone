@@ -91,7 +91,9 @@ Quando `main` è già oltre la release upstream (per esempio `v1.77.0-DEV` prima
 v1.77.0), un tag su `main` non passa il controllo della CI: si fa una release da un ramo stabile, come
 `v1.76-webui` per [`v1.76.0-webui.3`](https://github.com/manprint/rclone/releases/tag/v1.76.0-webui.3),
 partito dal tag `v1.76.0` con lo stato verde di `main` di quel momento e un commit che registra la
-release.
+release. Le release successive sullo stesso ramo prendono da `main` i commit del fork arrivati dopo, con
+`git cherry-pick -x` (non i merge di upstream né gli adattamenti al nuovo codice upstream), come
+[`v1.76.0-webui.4`](https://github.com/manprint/rclone/releases/tag/v1.76.0-webui.4).
 
 Il job `release` parte solo se sono verdi tutti i job di build e test, quello Android e `webui`. Come
 upstream, che pubblica i binari dai job di build, non aspetta `lint`: il lint usa l'ultima versione di

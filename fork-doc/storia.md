@@ -310,3 +310,21 @@ Il ramo `v1.76-webui` parte dal tag `v1.76.0` e prende lo stato di `main` prima 
 Il tag `v1.76.0-webui.3` ripubblica quello stato (backport 01-11, `webui`, `docker-serve-webdav`,
 `fork-doc` aggiornato) sulla release upstream v1.76.0; le novità del merge v1.77.0-DEV restano su `main`
 e andranno nella prossima `v1.77.0-webui.1`.
+
+## 20. Release `v1.76.0-webui.4`
+
+La novità è il backend `gofilefree` ([gofilefree.md](gofilefree.md)), che usa Gofile con gli account senza
+Premium. È il primo codice del fork fuori dall'interfaccia web: il footprint ammette ora anche
+`backend/gofilefree/`, la sua registrazione in un file nuovo (`backend/all/gofilefree.go`), i suoi due file
+in `docs/` e, in `go.mod` e `go.sum`, solo righe aggiunte (la dipendenza `github.com/dop251/goja`), così
+un merge di upstream non trova mai una riga upstream cambiata.
+
+`main` ha unito il backend e poi `upstream/master` (72 commit): due backport non si applicavano più al
+nuovo codice upstream e sono stati rifatti sopra, `01-vfs-list-without-lock` (upstream aveva corretto una
+data race su `Dir.modTime` nelle stesse funzioni) e `07-serve-s3-small-hosts` (test aggiunti in coda a
+`backend_test.go` da entrambi i lati). `VERSION` su `main` resta `v1.77.0`, non ancora taggata upstream.
+
+La release viene quindi dal ramo `v1.76-webui`, come `v1.76.0-webui.3`: sopra quello stato ci sono i
+commit del fork arrivati su `main` dopo, presi con `git cherry-pick -x` e applicati senza conflitti (i tre
+del backend, l'adattamento al footprint e due commit di script e documentazione). Non ci sono il merge di
+upstream e il suo adattamento dei backport, che restano su `main` per `v1.77.0-webui.1`.

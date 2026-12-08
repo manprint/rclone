@@ -1,4 +1,4 @@
-From d5840e0e95eebfd9eb067c3e92a2f5461f0217bc Mon Sep 17 00:00:00 2001
+From 0344686c5d64affabe08b75953863d45404718f6 Mon Sep 17 00:00:00 2001
 From: Fabio <fabio@git.it>
 Date: Sat, 7 Nov 2026 13:39:32 +0100
 Subject: [PATCH] serve s3: use less memory and CPU with big objects on small
@@ -21,17 +21,17 @@ before completing an upload (cmd/serve/s3/multipart.go close(ctx)).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- cmd/serve/s3/backend.go        | 151 ++++++++++++++++++++++++++----
- cmd/serve/s3/backend_test.go   | 208 +++++++++++++++++++++++++++++++++++++++++
- cmd/serve/s3/multipart.go      |  37 +++++++-
- cmd/serve/s3/multipart_test.go | 165 +++++++++++++++++++++++++++++++-
+ cmd/serve/s3/backend.go        | 151 +++++++++++++++++++++---
+ cmd/serve/s3/backend_test.go   | 208 +++++++++++++++++++++++++++++++++
+ cmd/serve/s3/multipart.go      |  37 +++++-
+ cmd/serve/s3/multipart_test.go | 165 +++++++++++++++++++++++++-
  cmd/serve/s3/s3.go             |   5 +
- cmd/serve/s3/serve_s3.md       |  29 +++++-
+ cmd/serve/s3/serve_s3.md       |  29 ++++-
  cmd/serve/s3/server.go         |   9 ++
  7 files changed, 579 insertions(+), 25 deletions(-)
 
 diff --git a/cmd/serve/s3/backend.go b/cmd/serve/s3/backend.go
-index 0847eddbc..cc8408d4b 100644
+index 2c1e6baa9..f3525f927 100644
 --- a/cmd/serve/s3/backend.go
 +++ b/cmd/serve/s3/backend.go
 @@ -25,6 +25,7 @@ import (
@@ -143,7 +143,7 @@ index 0847eddbc..cc8408d4b 100644
  	meta := om.meta
  	delete(meta, "Last-Modified")
  	mtime, ok := meta["X-Amz-Meta-Mtime"]
-@@ -249,6 +298,7 @@ func (b *s3Backend) SetObjectTagging(ctx context.Context, bucketName, objectName
+@@ -252,6 +301,7 @@ func (b *s3Backend) SetObjectTagging(ctx context.Context, bucketName, objectName
  // directory marker of the directory at fp.
  func (t *tenant) removeMeta(fp string) {
  	t.meta.Remove(fp)
@@ -151,7 +151,7 @@ index 0847eddbc..cc8408d4b 100644
  }
  
  // storeDirMarker records that a directory marker was put for the
-@@ -383,7 +433,6 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
+@@ -396,7 +446,6 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
  	// to hashing the VFS cache when the backing object is not available yet.
  	entry := node.DirEntry()
  	size := node.Size()
@@ -159,7 +159,7 @@ index 0847eddbc..cc8408d4b 100644
  
  	mimeType := fs.MimeTypeFromName(objectName)
  	if fobj, ok := entry.(fs.Object); ok {
-@@ -396,13 +445,12 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
+@@ -409,13 +458,12 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
  	}
  
  	var partSizes []int64
@@ -177,7 +177,7 @@ index 0847eddbc..cc8408d4b 100644
  
  	return &gofakes3.Object{
  		Name:      objectName,
-@@ -454,7 +502,6 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
+@@ -467,7 +515,6 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
  	file := node.(*vfs.File)
  
  	size := node.Size()
@@ -185,7 +185,7 @@ index 0847eddbc..cc8408d4b 100644
  
  	in, err := file.Open(os.O_RDONLY)
  	if err != nil {
-@@ -491,13 +538,12 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
+@@ -504,13 +551,12 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
  	}
  
  	var partSizes []int64
@@ -203,7 +203,7 @@ index 0847eddbc..cc8408d4b 100644
  
  	return &gofakes3.Object{
  		Name:      objectName,
-@@ -748,10 +794,29 @@ func (b *s3Backend) commitObject(ctx context.Context, _vfs *vfs.VFS, tmpFp, fp s
+@@ -764,10 +810,29 @@ func (b *s3Backend) commitObject(ctx context.Context, _vfs *vfs.VFS, tmpFp, fp s
  
  // objectHash returns the hash returned as the ETag of the object at fp.
  func (b *s3Backend) objectHash(ctx context.Context, _vfs *vfs.VFS, fp string, node vfs.Node) []byte {
@@ -235,7 +235,7 @@ index 0847eddbc..cc8408d4b 100644
  }
  
  // DeleteMulti deletes multiple objects in a single request.
-@@ -942,3 +1007,55 @@ func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket
+@@ -963,3 +1028,55 @@ func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket
  		LastModified: gofakes3.NewContentTime(cStat.ModTime()),
  	}, nil
  }
@@ -292,13 +292,13 @@ index 0847eddbc..cc8408d4b 100644
 +	}
 +}
 diff --git a/cmd/serve/s3/backend_test.go b/cmd/serve/s3/backend_test.go
-index 1642a7275..15b9fcf4b 100644
+index 0aea5638e..027194784 100644
 --- a/cmd/serve/s3/backend_test.go
 +++ b/cmd/serve/s3/backend_test.go
-@@ -4,9 +4,12 @@ import (
- 	"context"
+@@ -5,9 +5,12 @@ import (
  	"crypto/md5"
  	"encoding/hex"
+ 	"errors"
 +	"fmt"
  	"io"
  	"os"
@@ -308,7 +308,7 @@ index 1642a7275..15b9fcf4b 100644
  	"strings"
  	"testing"
  	"time"
-@@ -18,6 +21,8 @@ import (
+@@ -19,6 +22,8 @@ import (
  	"github.com/rclone/rclone/fs"
  	"github.com/rclone/rclone/fs/config/obscure"
  	"github.com/rclone/rclone/fs/hash"
@@ -317,7 +317,7 @@ index 1642a7275..15b9fcf4b 100644
  	"github.com/rclone/rclone/fstest"
  	"github.com/rclone/rclone/vfs"
  	"github.com/rclone/rclone/vfs/vfscommon"
-@@ -309,6 +314,119 @@ func TestMetadataStale(t *testing.T) {
+@@ -310,6 +315,119 @@ func TestMetadataStale(t *testing.T) {
  	assert.Equal(t, "", colour(ctxA), "metadata kept after the object was changed on the backend")
  }
  
@@ -437,11 +437,10 @@ index 1642a7275..15b9fcf4b 100644
  // TestCopyObjectMetadata checks a copy gets exactly the metadata given,
  // as worked out by gofakes3 from the metadata directive, and keeps the
  // source's modification time without adding it to the metadata.
-@@ -478,3 +596,93 @@ func TestFileDirConflicts(t *testing.T) {
- 		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrInvalidRequest), "%s: %v", test.key, err)
+@@ -480,6 +598,96 @@ func TestFileDirConflicts(t *testing.T) {
  	}
  }
-+
+ 
 +// TestPartRuns checks the part sizes of multipart objects are stored as
 +// runs of parts of the same size and read back as they were.
 +func TestPartRuns(t *testing.T) {
@@ -531,8 +530,12 @@ index 1642a7275..15b9fcf4b 100644
 +		return os.IsNotExist(err)
 +	}, 10*time.Second, 10*time.Millisecond)
 +}
++
+ // listErrorFs fails listings of failDir once err is set.
+ type listErrorFs struct {
+ 	fs.Fs
 diff --git a/cmd/serve/s3/multipart.go b/cmd/serve/s3/multipart.go
-index 6e0665a04..02e5dc690 100644
+index 1722681f6..37d6ffbf6 100644
 --- a/cmd/serve/s3/multipart.go
 +++ b/cmd/serve/s3/multipart.go
 @@ -64,6 +64,7 @@ type multipartUpload struct {
@@ -796,10 +799,10 @@ index d8f7826a3..b40e0df3c 100644
  // Content-MD5 the client declared is rejected, and that the upload it
  // corrupted is failed rather than left for the client to retry.
 diff --git a/cmd/serve/s3/s3.go b/cmd/serve/s3/s3.go
-index 4a131be63..57a8a3501 100644
+index dd75da49c..270967e12 100644
 --- a/cmd/serve/s3/s3.go
 +++ b/cmd/serve/s3/s3.go
-@@ -65,6 +65,10 @@ var OptionsInfo = fs.Options{{
+@@ -66,6 +66,10 @@ var OptionsInfo = fs.Options{{
  	Name:    "multipart_expiry",
  	Default: fs.Duration(24 * time.Hour),
  	Help:    "Abort incomplete multipart uploads idle for longer than this, 0 to keep forever",
@@ -810,7 +813,7 @@ index 4a131be63..57a8a3501 100644
  }}.
  	Add(httplib.ConfigInfo).
  	Add(httplib.AuthConfigInfo)
-@@ -82,6 +86,7 @@ type Options struct {
+@@ -83,6 +87,7 @@ type Options struct {
  	MultipartMaxUploads           int           `config:"multipart_max_uploads"`
  	MetadataMaxObjects            int           `config:"metadata_max_objects"`
  	MultipartExpiry               fs.Duration   `config:"multipart_expiry"`
@@ -913,3 +916,6 @@ index 2204681cf..3fd7445f1 100644
  	err := w.server.Shutdown()
  	// Uploads in progress hold their VFS so must go first
  	w.backend.forgetAllUploads()
+-- 
+2.43.0
+

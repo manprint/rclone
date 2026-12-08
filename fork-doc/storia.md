@@ -328,3 +328,9 @@ La release viene quindi dal ramo `v1.76-webui`, come `v1.76.0-webui.3`: sopra qu
 commit del fork arrivati su `main` dopo, presi con `git cherry-pick -x` e applicati senza conflitti (i tre
 del backend, l'adattamento al footprint e due commit di script e documentazione). Non ci sono il merge di
 upstream e il suo adattamento dei backport, che restano su `main` per `v1.77.0-webui.1`.
+
+La prima CI del tag ha avuto `lint` rosso per govulncheck: `GO-2026-6974`, pubblicata dopo
+`v1.76.0-webui.3`, in `go.opentelemetry.io/otel/trace` v1.45.0, la versione di upstream v1.76.0.
+Upstream l'ha corretta su `master` con `597e3f31b` (otel v1.47.0), già su `main`: sul ramo è il
+backport `12-otel-trace-security`, e il tag `v1.76.0-webui.4`, che non aveva ancora una release, è stato
+spostato sul commit nuovo.

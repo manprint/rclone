@@ -56,7 +56,6 @@ directories to and from different cloud storage providers.
 - FlashBlade [:page_facing_up:](https://rclone.org/s3/#pure-storage-flashblade)
 - FTP [:page_facing_up:](https://rclone.org/ftp/)
 - GoFile [:page_facing_up:](https://rclone.org/gofile/)
-- GoFile (free accounts) [:page_facing_up:](https://rclone.org/gofilefree/)
 - Google Cloud Storage [:page_facing_up:](https://rclone.org/googlecloudstorage/)
 - Google Drive [:page_facing_up:](https://rclone.org/drive/)
 - Google Photos [:page_facing_up:](https://rclone.org/googlephotos/)

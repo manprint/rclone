@@ -30,6 +30,8 @@ d'uso è in [uso.md](uso.md), la build in [build.md](build.md), la CI in [ci-e-r
 | `.github/workflows/fork-*.yml` | CI del fork, generata da `gen-ci.py` a partire dai workflow upstream |
 | `webui/justfile`, `webui/docker/` | Recipe `just` e `Dockerfile` per l'immagine Docker e per i binari compilati in Docker |
 | `cmd/serve/webdav/webdav_webui.go` | Il collegamento tra `serve webdav` e il package: registra i flag, crea la UI se le condizioni lo permettono e la aggancia al server |
+| `backend/gofilefree/` | Il backend `gofilefree` ([gofilefree.md](gofilefree.md)): `gofilefree.go` (il backend), `websitetoken.go` (token del sito calcolato con lo script di Gofile in goja), `throttle.go` (intervallo tra le chiamate API), `listingcache.go` (cache degli elenchi) |
+| `backend/all/gofilefree.go` | Registra `gofilefree` in un file nuovo, così `all.go` resta quello upstream |
 
 Il package `webui` non conosce `serve webdav`: riceve tutto dal glue attraverso `webui.Config` (VFS,
 controllo dei percorsi, autenticazione, realm, `--disable-zip`, CORS e intestazioni di risposta). Così le
@@ -45,7 +47,8 @@ commento `// fork:webui` e nessuna riga upstream cambiata:
 3. la chiamata `w.webuiUse(router)` dopo gli altri middleware e prima di `router.Handle`.
 
 `check-footprint.sh` fallisce se il fork tocca altri file upstream, se `webdav.go` ha righe tolte o
-cambiate, o più di tre righe aggiunte.
+cambiate, o più di tre righe aggiunte, o se `go.mod` e `go.sum` hanno righe upstream tolte o cambiate
+(vedi [Dipendenze](#dipendenze-in-gomod)).
 
 ### PreAuth e Handler
 
@@ -98,7 +101,8 @@ git push origin main                                                # quando lo 
 Lo script, che non fa mai push, esegue nell'ordine: `git fetch`, `git merge --no-edit upstream/master` con
 `rerere` acceso, `webui/scripts/gen-ci.py` (rigenera la [CI del fork](ci-e-release.md) e la committa se
 cambia) e poi i controlli `webui/scripts/check-footprint.sh` (confronto con il ramo appena unito),
-`go build ./...`, `go test` dei package del fork (`./webui/...`, `./cmd/serve/webdav/`, `./lib/http/...`)
+`go build ./...`, `go test` dei package del fork (`./webui/...`, `./cmd/serve/webdav/`, `./lib/http/...`,
+`./backend/gofilefree/`)
 e di ogni package toccato da un backport (ricavati da `webui/backports/*.patch`: `cmd/serve/s3`,
 `vfs`, `cmd/serve/sftp`, `cmd/serve/http`, `fs/chunkedreader`), e
 `RCLONE_WEBUI=false go test ./cmd/serve/webdav/`. Stampa `OK` solo se tutto passa. Se non esiste il
@@ -116,6 +120,26 @@ controlli). Per rinunciare: `git merge --abort`.
 
 Dopo ogni sincronizzazione, se `go test` fallisce nei test di PreAuth, upstream ha cambiato l'ordine dei
 middleware o delle opzioni di `libhttp.NewServer`: va adattato il glue, non gli asset.
+
+### Dipendenze in go.mod
+
+Il fork segue upstream per le dipendenze: in `go.mod` e `go.sum` aggiunge solo quelle del proprio codice
+(`github.com/dop251/goja` e le sue dipendenze per `gofilefree`) e non cambia né toglie righe upstream. Se
+upstream cambia una riga vicina a una aggiunta, il merge dà conflitto su `go.mod` o `go.sum`. Si prende la
+versione upstream e si riaggiungono le dipendenze del fork, poi si chiude il merge e si rilancia lo script:
+
+```bash
+git checkout --theirs go.mod go.sum              # la versione upstream
+go get github.com/dop251/goja@<versione in uso>  # quella che c'era in go.mod prima del merge
+go mod tidy
+git add go.mod go.sum && git commit --no-edit
+webui/scripts/sync-upstream.sh
+```
+
+Se il footprint segnala una riga upstream cambiata, una dipendenza del fork richiede una versione più
+recente di un modulo che upstream usa: si sceglie una versione di goja compatibile con quelle di upstream,
+oppure si aspetta che upstream aggiorni quel modulo. Lo stesso vale se upstream aggiunge un modulo che il
+fork usa già: si tiene la riga upstream.
 
 ### Backport da upstream
 

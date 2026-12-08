@@ -129,8 +129,11 @@ To stay clear of them:
 - Folder listings are cached for a minute by default and kept up to
   date with the changes rclone makes, so for example uploading files
   into a folder doesn't list it again for each file. Changes made
-  outside rclone (for example on the web site) show up once the cached
-  listing expires. This can be changed with
+  outside rclone (for example on the web site) show up in listings once
+  the cached listing expires. Looking up a single file or directory
+  which isn't in a listing fetched more than 10 seconds ago reads the
+  listing again, so a file added outside rclone isn't duplicated by an
+  upload with the same name. The cache time can be changed with
   `--gofilefree-listing-cache-time`.
 - Only the request parameters the web site uses are sent when listing.
 

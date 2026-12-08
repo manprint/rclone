@@ -334,3 +334,9 @@ La prima CI del tag ha avuto `lint` rosso per govulncheck: `GO-2026-6974`, pubbl
 Upstream l'ha corretta su `master` con `597e3f31b` (otel v1.47.0), già su `main`: sul ramo è il
 backport `12-otel-trace-security`, e il tag `v1.76.0-webui.4`, che non aveva ancora una release, è stato
 spostato sul commit nuovo.
+
+La CI di `main` ha poi mostrato su macOS un data race in `TestTempObjectExpiry`, test del backport
+`07-serve-s3-small-hosts`: avviava il server con `w.Serve` in una goroutine e lo chiudeva senza una
+richiesta che ne mostrasse l'avvio, quindi `Shutdown` poteva chiamare `Wait` sul `WaitGroup` del server
+mentre `Serve` chiamava ancora `Add`. Il test ora avvia il server in modo sincrono, su `main` e sul ramo,
+con la patch 07 aggiornata; il tag è stato spostato di nuovo.

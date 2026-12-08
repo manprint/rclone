@@ -43,6 +43,9 @@ const (
 	defaultUserAgent     = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 	defaultPacerMinSleep = fs.Duration(2 * time.Second)
 	defaultListingCache  = fs.Duration(time.Minute)
+	// lookupRecheckAge is the age after which a cached listing which doesn't
+	// contain an item being looked up is fetched again.
+	lookupRecheckAge = 10 * time.Second
 )
 
 // listingGroup makes concurrent listings of the same folder share API calls
@@ -117,7 +120,10 @@ wins. Uploads and downloads are not limited by it.`,
 Listing a folder needs API calls, which Gofile rate limits heavily, so
 listings are cached and kept up to date with the changes rclone makes.
 
-Changes made outside rclone show up once the cached listing expires.
+Changes made outside rclone show up in listings once the cached listing
+expires. Looking up a file or directory which isn't in a cached listing
+fetched more than 10 seconds ago reads the listing again, so files added
+outside rclone aren't duplicated.
 
 Set to 0 to disable the cache.`,
 			Default:  defaultListingCache,
@@ -321,7 +327,7 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, path string) (info *api.It
 		return nil, err
 	}
 
-	found, err := f.listAll(ctx, directoryID, false, true, func(item *api.Item) bool {
+	found, err := f.findInDir(ctx, directoryID, false, true, func(item *api.Item) bool {
 		if item.Name == leaf {
 			info = item
 			return true
@@ -555,7 +561,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 // FindLeaf finds a directory of name leaf in the folder with ID pathID
 func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut string, found bool, err error) {
 	// Find the leaf in pathID
-	found, err = f.listAll(ctx, pathID, true, false, func(item *api.Item) bool {
+	found, err = f.findInDir(ctx, pathID, true, false, func(item *api.Item) bool {
 		if item.Name == leaf {
 			pathIDOut = item.ID
 			return true
@@ -673,6 +679,23 @@ func (f *Fs) listAll(ctx context.Context, dirID string, directoriesOnly bool, fi
 		if fn(item) {
 			return true, nil
 		}
+	}
+	return false, nil
+}
+
+// findInDir looks for an item in dirID with listAll.
+//
+// If it isn't found in a cached listing older than lookupRecheckAge, the
+// listing is fetched again, so items added outside rclone are found
+// before they are duplicated.
+func (f *Fs) findInDir(ctx context.Context, dirID string, directoriesOnly bool, filesOnly bool, fn listAllFn) (found bool, err error) {
+	found, err = f.listAll(ctx, dirID, directoriesOnly, filesOnly, fn)
+	if found || err != nil {
+		return found, err
+	}
+	if age, ok := listings.age(dirID); ok && age > lookupRecheckAge {
+		listings.drop(dirID)
+		return f.listAll(ctx, dirID, directoriesOnly, filesOnly, fn)
 	}
 	return false, nil
 }
@@ -1130,6 +1153,34 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	return resp.Body, err
 }
 
+// removeReplaced removes the object oldID which newItem was uploaded to
+// replace, as Gofile can't overwrite files.
+//
+// If oldID can't be removed and is still there, newItem is removed
+// instead so a failed or cancelled replacement doesn't leave two files.
+func (f *Fs) removeReplaced(ctx context.Context, oldID string, newItem *api.Item) error {
+	err := f.deleteObject(ctx, oldID)
+	if err == nil {
+		return nil
+	}
+	err = fmt.Errorf("failed to delete existing object: %w", err)
+	// Clean up even if ctx was cancelled
+	ctx = context.WithoutCancel(ctx)
+	var result api.Contents
+	existsErr := f.getContents(ctx, oldID, url.Values{"page": {"1"}, "pageSize": {"1"}}, &result, false)
+	if isAPIErr(existsErr, "error-notFound") {
+		// It was removed after all
+		return nil
+	}
+	if existsErr != nil {
+		return err
+	}
+	if removeErr := f.deleteObject(ctx, newItem.ID); removeErr != nil {
+		fs.Errorf(f, "%s: failed to remove new upload after failing to remove the file it replaces, there are now two: %v", newItem.Name, removeErr)
+	}
+	return err
+}
+
 // Update the object with the contents of the io.Reader, modTime and size
 //
 // If existing is set then it updates the object rather than creating a new one.
@@ -1143,22 +1194,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	leaf, directoryID, err := o.fs.dirCache.FindPath(ctx, remote, true)
 	if err != nil {
 		return err
-	}
-
-	// If the file exists, delete it after a successful upload
-	if o.id != "" {
-		id := o.id
-		o.id = ""
-		defer func() {
-			if err != nil {
-				return
-			}
-			fs.Debugf(o, "Removing old object on successful upload")
-			deleteErr := o.fs.deleteObject(ctx, id)
-			if deleteErr != nil {
-				err = fmt.Errorf("failed to delete existing object: %w", deleteErr)
-			}
-		}()
 	}
 
 	// Do the upload
@@ -1186,6 +1221,13 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return fmt.Errorf("failed to upload file: %w", err)
 	}
 	listings.add(directoryID, &result.Data)
+	if o.id != "" {
+		fs.Debugf(o, "Removing old object on successful upload")
+		err = o.fs.removeReplaced(ctx, o.id, &result.Data)
+		if err != nil {
+			return err
+		}
+	}
 	return o.setMetaData(&result.Data)
 }
 

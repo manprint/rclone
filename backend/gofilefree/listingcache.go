@@ -37,6 +37,7 @@ type listingGen struct {
 
 // listingEntry is a cached folder listing
 type listingEntry struct {
+	fetched time.Time
 	expires time.Time
 	parent  string // ID of the parent folder
 	items   []api.Item
@@ -115,13 +116,37 @@ func (c *listingCache) put(dirID, parentID string, items []api.Item, ttl time.Du
 		}
 	}
 	c.entries[dirID] = &listingEntry{
+		fetched: now,
 		expires: now.Add(ttl),
 		parent:  parentID,
 		items:   append([]api.Item(nil), items...),
 	}
 }
 
+// age returns how long ago the cached listing of dirID was fetched, or
+// false if it isn't cached.
+func (c *listingCache) age(dirID string) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[dirID]
+	if !ok {
+		return 0, false
+	}
+	return c.now().Sub(entry.fetched), true
+}
+
+// drop removes the cached listing of dirID.
+func (c *listingCache) drop(dirID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dirGen[dirID]++
+	delete(c.entries, dirID)
+}
+
 // add adds item to the cached listing of its parent folder dirID, if cached.
+//
+// Gofile sets the modification time of dirID to the creation time of
+// item, so that is updated in the cached listing of the parent of dirID.
 func (c *listingCache) add(dirID string, item *api.Item) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -130,6 +155,16 @@ func (c *listingCache) add(dirID string, item *api.Item) {
 		newItem := *item
 		newItem.Children = nil
 		entry.items = append(entry.items, newItem)
+	}
+	if item.CreateTime == 0 {
+		return
+	}
+	for _, entry := range c.entries {
+		for i := range entry.items {
+			if entry.items[i].ID == dirID && entry.items[i].ModTime < item.CreateTime {
+				entry.items[i].ModTime = item.CreateTime
+			}
+		}
 	}
 }
 

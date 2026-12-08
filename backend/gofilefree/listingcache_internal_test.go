@@ -99,6 +99,14 @@ func TestListingCacheChanges(t *testing.T) {
 	_, ok := c.get("notcached")
 	assert.False(t, ok)
 
+	// Adding to a folder updates its modification time in its parent
+	c.add("a", &api.Item{ID: "f6", Name: "f6", CreateTime: 100})
+	c.add("a", &api.Item{ID: "f7", Name: "f7", CreateTime: 50})
+	items, _ = c.get("root")
+	assert.Equal(t, int64(100), items[0].ModTime)
+	items, _ = c.get("a")
+	assert.Equal(t, []string{"b", "f6", "f7"}, names(items))
+
 	c.update("f1", func(item *api.Item) { item.Name = "renamed" })
 	items, _ = c.get("root")
 	assert.Equal(t, []string{"a", "renamed", "f4"}, names(items))
@@ -132,4 +140,26 @@ func TestListingCacheMaxEntries(t *testing.T) {
 	assert.Equal(t, listingCacheMaxEntries, len(c.entries))
 	_, ok := c.get(fmt.Sprint(listingCacheMaxEntries + 9))
 	assert.True(t, ok, "newest entry should be cached")
+}
+
+func TestListingCacheAgeDrop(t *testing.T) {
+	c, now := newTestListingCache()
+	_, ok := c.age("dir")
+	assert.False(t, ok)
+
+	c.put("dir", "", []api.Item{{ID: "1"}}, time.Minute, c.generation("dir"))
+	*now = now.Add(15 * time.Second)
+	c.add("dir", &api.Item{ID: "2"}) // changes don't refresh the age
+	age, ok := c.age("dir")
+	require.True(t, ok)
+	assert.Equal(t, 15*time.Second, age)
+
+	// Dropping a listing stops a fetch in progress from caching it
+	gen := c.generation("dir")
+	c.drop("dir")
+	_, ok = c.get("dir")
+	assert.False(t, ok)
+	c.put("dir", "", nil, time.Minute, gen)
+	_, ok = c.get("dir")
+	assert.False(t, ok)
 }

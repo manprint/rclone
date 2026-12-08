@@ -103,7 +103,7 @@ echo "sync-upstream: tests"
 # The fork's own packages plus every package a backport touches: a backport
 # reworked on new upstream code can pass the footprint and still not compile
 # its tests.
-test_pkgs=(./webui/... ./cmd/serve/webdav/ ./lib/http/...)
+test_pkgs=(./webui/... ./cmd/serve/webdav/ ./lib/http/... ./backend/gofilefree/)
 shopt -s nullglob
 for patch in webui/backports/*.patch; do
 	while IFS= read -r dir; do

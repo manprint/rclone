@@ -340,3 +340,16 @@ La CI di `main` ha poi mostrato su macOS un data race in `TestTempObjectExpiry`,
 richiesta che ne mostrasse l'avvio, quindi `Shutdown` poteva chiamare `Wait` sul `WaitGroup` del server
 mentre `Serve` chiamava ancora `Add`. Il test ora avvia il server in modo sincrono, su `main` e sul ramo,
 con la patch 07 aggiornata; il tag è stato spostato di nuovo.
+
+## 21. Release `v1.76.0-webui.5`
+
+Il backend `gofilefree` ([gofilefree.md](gofilefree.md)) fa meno chiamate a Gofile e si ferma prima che
+Gofile banni l'IP: cancella fino a 100 elementi per chiamata, controlla che una cartella sia vuota con una
+chiamata sola, tiene in cache gli elenchi in più casi e lo spazio usato. L'intervallo tra le chiamate, le
+pause dopo un limite e lo script del token sono condivisi tra i processi rclone nella cache di rclone,
+perché Gofile conta insieme le loro chiamate. Dopo quattro limiti di fila le chiamate falliscono con un
+errore fatale invece di aspettare.
+
+Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti: i file del backend sono
+uguali su `main` e sul ramo. I test nuovi usano un server HTTP locale al posto di Gofile; `TestIntegration`,
+che usa un account vero, non è stato eseguito su questo commit.

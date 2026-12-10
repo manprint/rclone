@@ -109,9 +109,11 @@ The token is computed from the user agent, so this backend always uses
 the one set with `--gofilefree-user-agent`, which defaults to that of a
 common web browser, instead of the one set with `--user-agent`.
 
-If Gofile refuses a token (`error-notPremium`) rclone stops listing for
-the rest of the run rather than risk getting the IP address banned.
-This happens if Gofile changes how the token is computed, and also,
+If Gofile refuses a token (`error-notPremium` or `error-wrongToken`)
+rclone stops listing for the rest of the run rather than risk getting
+the IP address banned, and the other rclone processes using the same
+[cache directory](#shared-state) don't list for 10 minutes. This
+happens if Gofile changes how the token is computed, and also,
 apparently, when using an IP address belonging to a data centre.
 
 ### Rate limits
@@ -125,27 +127,69 @@ minute, and repeatedly exceeding them may get the IP address banned.
 To stay clear of them:
 
 - rclone makes at most one API call every 2 seconds by default, shared
-  by all the `gofilefree` remotes in use. This can be changed with
-  `--gofilefree-pacer-min-sleep`.
+  by all the `gofilefree` remotes in use, including those of other
+  rclone processes using the same [cache directory](#shared-state).
+  This can be changed with `--gofilefree-pacer-min-sleep`.
 - Folder listings are cached for a minute by default and kept up to
   date with the changes rclone makes, so for example uploading files
   into a folder doesn't list it again for each file. Changes made
   outside rclone (for example on the web site) show up in listings once
   the cached listing expires. Looking up a single file or directory
-  which isn't in a listing fetched more than 10 seconds ago (for each
+  which isn't in a listing fetched more than 30 seconds ago (for each
   call the listing took) reads the listing again, so a file added
   outside rclone isn't duplicated by an upload with the same name.
-  Removing a directory always reads its listing again to check it is
-  empty. The cache time can be changed with
+  Removing a directory always asks Gofile whether it is empty, which
+  takes one call. The cache time can be changed with
   `--gofilefree-listing-cache-time`.
 - Listings are made with the same request parameters as the web site,
   which lists 100 items in each call without Premium.
+- Files and directories removed at the same time are removed with one
+  API call for up to 100 of them, as the web site does.
+- The usage `rclone about` shows is cached for as long as the listings,
+  or until rclone changes it.
 
-If the limit is exceeded anyway, rclone pauses API calls for a minute
-and then makes them less often for a while.
+If the limit is exceeded anyway, rclone pauses API calls for a minute,
+or for as long as Gofile asks, and then makes them less often for a
+while. The pause doubles each time the limit is exceeded again straight
+after it. After 4 times in a row, or if the pause would be longer than
+10 minutes, rclone stops with a fatal error instead of waiting, as
+carrying on may get the IP address banned: wait at least 10 minutes
+before trying again. If Gofile stops answering, which is what a banned
+IP address sees, rclone waits 30 seconds between API calls.
 
 Uploads and downloads aren't affected by these limits, but operations
-on many directories need many API calls so will be slow.
+on many directories need many API calls so will be slow. If Gofile rate
+limits uploads or downloads they pause in the same way, separately
+from the API calls.
+
+To make fewer calls:
+
+- Use `--transfers 3` or less, as the web site uploads at most 3 files
+  at a time.
+- Use `--no-update-dir-modtime` if the modification times of
+  directories don't matter, as setting them takes an API call for each
+  directory something was copied to.
+- Don't use the web site, or other programs using the same account or
+  IP address, while rclone is running, as their calls count towards the
+  same limits.
+
+### Shared state
+
+Gofile counts the calls of all the programs using an IP address
+together, so rclone processes share what they know about the limits in
+the `gofilefree` directory of the rclone cache directory (see
+`--cache-dir`): when the next call can be made, the pauses after the
+limit was exceeded, a token having been refused and the script
+computing the token, which is then downloaded once for all of them.
+This matters with programs which run rclone many times, for example a
+graphical interface running it for each folder opened.
+
+The account ID and root folder ID of each access token are stored
+there too, so they aren't read from Gofile again when rclone can't
+save them in the config file. The access token itself isn't stored.
+
+If the directory can't be written to, each rclone process keeps to the
+limits on its own.
 
 ### Modification times and hashes
 
@@ -229,7 +273,13 @@ content is kept for 10 days of inactivity, and longer as long as it
 keeps being downloaded. Don't use free accounts for backups.
 
 Free accounts are limited to 10,000 stored items. Uploads past that
-fail with `error-limits`.
+fail with `error-limits`, which stops rclone with a fatal error as
+nothing else can be stored.
+
+Gofile moves files which weren't downloaded for too long to cold
+storage and only gives them back to Premium accounts. It also pauses
+the downloads without Premium from a server which is overloaded.
+Rclone reports an error when downloading such files.
 
 The Premium API features aren't available, so:
 
@@ -260,3 +310,8 @@ Duplicated files cause problems with the syncing and you will see
 messages in the log about duplicates.
 
 Use `rclone dedupe` to fix duplicated files.
+
+Rclone tries not to make them: if Gofile doesn't answer when asked to
+make a directory, rclone checks whether it was made before asking
+again, and when it can't remove the file an upload replaces it removes
+the upload instead.

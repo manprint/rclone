@@ -45,14 +45,14 @@ func (f *Fs) internalTestRemoveReplaced(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	err := f.removeReplaced(cancelled, old.id, &api.Item{ID: newer.id, Name: remote})
+	err := f.removeReplaced(cancelled, old.dirID, old.id, &api.Item{ID: newer.id, ParentFolder: newer.dirID, Name: remote})
 	require.Error(t, err)
 	assert.Equal(t, []string{old.id}, f.objectIDs(ctx, t, remote), "only the old object should be left")
 
 	// If the old object has gone anyway the replacement succeeds
 	newer = f.putUnchecked(ctx, t, remote, "new")
 	require.NoError(t, old.Remove(ctx))
-	require.NoError(t, f.removeReplaced(ctx, old.id, &api.Item{ID: newer.id, Name: remote}))
+	require.NoError(t, f.removeReplaced(ctx, old.dirID, old.id, &api.Item{ID: newer.id, ParentFolder: newer.dirID, Name: remote}))
 	assert.Equal(t, []string{newer.id}, f.objectIDs(ctx, t, remote))
 	require.NoError(t, newer.Remove(ctx))
 }
@@ -68,7 +68,7 @@ func (f *Fs) internalTestLookupRecheck(t *testing.T) {
 		require.NoError(t, o.Remove(ctx))
 	}()
 	// Pretend the object was added after the listing was cached
-	listings.remove(o.id)
+	listings.remove("", o.id)
 	_, err = f.List(ctx, "")
 	require.NoError(t, err)
 
@@ -96,7 +96,7 @@ func (f *Fs) internalTestRmdirAddedOutside(t *testing.T) {
 	require.Empty(t, entries)
 	o := f.putUnchecked(ctx, t, dir+"/file.txt", "outside")
 	// Pretend the file was added after the listing was cached
-	listings.remove(o.id)
+	listings.remove("", o.id)
 	entries, err = f.List(ctx, dir)
 	require.NoError(t, err)
 	require.Empty(t, entries, "the cached listing should be used")

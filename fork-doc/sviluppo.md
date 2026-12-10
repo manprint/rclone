@@ -30,7 +30,7 @@ d'uso è in [uso.md](uso.md), la build in [build.md](build.md), la CI in [ci-e-r
 | `.github/workflows/fork-*.yml` | CI del fork, generata da `gen-ci.py` a partire dai workflow upstream |
 | `webui/justfile`, `webui/docker/` | Recipe `just` e `Dockerfile` per l'immagine Docker e per i binari compilati in Docker |
 | `cmd/serve/webdav/webdav_webui.go` | Il collegamento tra `serve webdav` e il package: registra i flag, crea la UI se le condizioni lo permettono e la aggancia al server |
-| `backend/gofilefree/` | Il backend `gofilefree` ([gofilefree.md](gofilefree.md)): `gofilefree.go` (il backend), `websitetoken.go` (token del sito calcolato con lo script di Gofile in goja), `throttle.go` (intervallo tra le chiamate API), `listingcache.go` (cache degli elenchi) |
+| `backend/gofilefree/` | Il backend `gofilefree` ([gofilefree.md](gofilefree.md)): `gofilefree.go` (il backend), `websitetoken.go` (token del sito calcolato con lo script di Gofile in goja), `throttle.go` (intervallo tra le chiamate e pause dopo i limiti), `sharedstate.go` (stato condiviso tra i processi rclone, nella cartella della cache), `listingcache.go` (cache degli elenchi) |
 | `backend/all/gofilefree.go` | Registra `gofilefree` in un file nuovo, così `all.go` resta quello upstream |
 
 Il package `webui` non conosce `serve webdav`: riceve tutto dal glue attraverso `webui.Config` (VFS,

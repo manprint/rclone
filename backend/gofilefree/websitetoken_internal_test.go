@@ -194,3 +194,75 @@ func TestWebsiteTokenSignerBadScript(t *testing.T) {
 		})
 	}
 }
+
+// Signers of different processes share the script and the refused tokens
+func TestWebsiteTokenSignerShared(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeServer(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	newProcess := func() *websiteTokenSigner {
+		s := newWebsiteTokenSigner(srv.URL)
+		s.now = func() time.Time { return now }
+		s.share(newSharedState(dir))
+		return s
+	}
+	token := func(s *websiteTokenSigner) error {
+		token, err := s.token(ctx, srv.Client(), "test-agent", "account-token")
+		if err == nil {
+			assert.Equal(t, tokenGood, token)
+		}
+		return err
+	}
+
+	// The script fetched by one process is used by the others
+	s1 := newProcess()
+	require.NoError(t, token(s1))
+	assert.Equal(t, int32(1), srv.fetches.Load())
+	now = now.Add(wtRefreshAfter / 2)
+	s2 := newProcess()
+	require.NoError(t, token(s2))
+	assert.Equal(t, int32(1), srv.fetches.Load())
+
+	// for as long as the process which fetched it uses it
+	now = now.Add(wtRefreshAfter/2 + time.Second)
+	require.NoError(t, token(s2))
+	assert.Equal(t, int32(2), srv.fetches.Load())
+	require.NoError(t, token(s1))
+	assert.Equal(t, int32(2), srv.fetches.Load(), "should use the script the other process fetched")
+	require.NoError(t, token(newProcess()))
+	assert.Equal(t, int32(2), srv.fetches.Load())
+
+	// A script from somewhere else isn't used
+	other := newFakeServer(t)
+	s := newProcess()
+	s.scriptURL = other.URL
+	_, err := s.token(ctx, other.Client(), "test-agent", "account-token")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), other.fetches.Load())
+	require.NoError(t, token(newProcess()))
+	assert.Equal(t, int32(3), srv.fetches.Load())
+
+	// A token refused in one process stops the others issuing them
+	cause := errors.New("error-wrongToken")
+	rejected := s1.reject(cause)
+	assert.ErrorIs(t, rejected, errTokenRefused)
+	now = now.Add(time.Minute)
+	for _, s := range []*websiteTokenSigner{s2, newProcess()} {
+		err := token(s)
+		assert.ErrorIs(t, err, errTokenRefused)
+		assert.True(t, fserrors.IsNoRetryError(err))
+		assert.Contains(t, err.Error(), "error-wrongToken")
+	}
+	assert.Equal(t, int32(3), srv.fetches.Load())
+
+	// for a while, then they fetch the script again as it may have changed
+	now = now.Add(wtRefusedPause)
+	require.NoError(t, token(s2))
+	assert.Equal(t, int32(4), srv.fetches.Load())
+	require.NoError(t, token(newProcess()))
+	assert.Equal(t, int32(4), srv.fetches.Load())
+
+	// but not the process whose token was refused
+	assert.Equal(t, rejected, token(s1))
+}

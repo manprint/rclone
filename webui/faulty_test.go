@@ -308,7 +308,9 @@ func TestNoFallthroughOnRemoteError(t *testing.T) {
 
 	t.Run("NotFoundFallsThrough", func(t *testing.T) {
 		f.setListFault(nil)
-		rec := do(h, "GET", "/nope/", "Accept", browserAccept)
+		rec := do(h, "GET", "/nope", "Accept", browserAccept)
+		assert.Equal(t, http.StatusTeapot, rec.Code)
+		rec = do(h, "GET", "/nope/?zip", "Accept", browserAccept)
 		assert.Equal(t, http.StatusTeapot, rec.Code)
 	})
 }

@@ -127,17 +127,32 @@ func (u *UI) PreAuth(next http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
+		identityForHead(r)
 		next.ServeHTTP(w, r)
 	})
+}
+
+// identityForHead makes the server reply to a HEAD request as it would to
+// one which accepts no compression
+//
+// The server compresses text, and for a HEAD request it compresses the
+// body which isn't there: the reply then carries the length of an empty
+// gzip stream, 20 bytes, as the Content-Length of the file. Whoever asks
+// for the size of a text file from a browser, which always accepts gzip,
+// is told 20.
+func identityForHead(r *http.Request) {
+	if r.Method == http.MethodHead {
+		r.Header.Del("Accept-Encoding")
+	}
 }
 
 // Handler returns the handler for authenticated requests
 //
 // It refuses the requests which would delete or replace contents when
 // --webui-allow-delete is off, serves the tokens for downloads, the
-// directory, edit and view pages and the operations of browsers, and
-// sandboxes the files which can run scripts. Everything else is passed to
-// next.
+// directory, edit and view pages and the operations of browsers,
+// sandboxes the files which can run scripts and has browsers revalidate
+// the files they cache. Everything else is passed to next.
 func (u *UI) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u.refuseDelete(w, r) {
@@ -151,6 +166,7 @@ func (u *UI) Handler(next http.Handler) http.Handler {
 			return
 		}
 		sandboxActive(w, r)
+		revalidateFile(w, r)
 		next.ServeHTTP(w, r)
 	})
 }

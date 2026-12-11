@@ -271,10 +271,142 @@ func TestWebUIListingHTML(t *testing.T) {
 	})
 
 	t.Run("NotFound", func(t *testing.T) {
+		// A file is not a directory, and a missing one has no page
+		for _, target := range []string{"nope", "x.txt/"} {
+			resp, body := doRequest(t, "GET", url+target, browserHeaders)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode, target)
+			assert.NotContains(t, body, "index-data", target)
+		}
+	})
+}
+
+// TestWebUIMissingDir checks a directory which doesn't exist yet has the
+// page an upload into it is made from, where there can be uploads
+func TestWebUIMissingDir(t *testing.T) {
+	dir := listingDir(t)
+	url := startWebUIDir(t, dir, nil, nil, nil)
+
+	resp, body := doRequest(t, "GET", url+"new/deep/", browserHeaders)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	data := pageData(t, body)
+	assert.Equal(t, "Index", data.Kind)
+	assert.Equal(t, "/new/deep", data.Href)
+	assert.False(t, data.DirExists)
+	assert.True(t, data.AllowUpload)
+	assert.Empty(t, data.Paths)
+	assert.NoDirExists(t, filepath.Join(dir, "new"), "showing the page creates nothing")
+
+	resp, body = doRequest(t, "GET", url+"new/?json", nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, `"dir_exists":false`)
+	assert.Contains(t, body, `"paths":[]`)
+
+	// A search there finds nothing rather than failing
+	resp, body = doRequest(t, "GET", url+"new/?q=a&json", nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, `"paths":[]`)
+
+	// The upload which the page offers creates the directory
+	resp, _ = send(t, "PUT", url+"new/deep/f.txt", "content", withOrigin(nil))
+	assert.Equal(t, http.StatusCreated, resp.StatusCode)
+	_, body = doRequest(t, "GET", url+"new/deep/?json", nil)
+	data = jsonData(t, body)
+	assert.True(t, data.DirExists)
+	assert.Equal(t, []string{"f.txt"}, names(data.Paths))
+
+	// Nothing else is served for a directory which isn't there
+	for _, target := range []string{"nope/?zip", "nope/?disk-stats", "nope"} {
+		resp, _ = doRequest(t, "GET", url+target, browserHeaders)
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode, target)
+	}
+	// Other clients are told it isn't there, as without the UI
+	resp, _ = doRequest(t, "GET", url+"nope/", nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	resp, _ = doRequest(t, "PROPFIND", url+"nope/", nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	t.Run("ReadOnly", func(t *testing.T) {
+		vfsOpt := vfscommon.Opt
+		vfsOpt.ReadOnly = true
+		url := startWebUIDir(t, dir, nil, nil, &vfsOpt)
 		resp, body := doRequest(t, "GET", url+"nope/", browserHeaders)
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 		assert.NotContains(t, body, "index-data")
 	})
+}
+
+// TestWebUIFileCaching checks browsers are told to revalidate the files
+// they cache, so that they don't show a file as it was before another
+// client changed it
+func TestWebUIFileCaching(t *testing.T) {
+	dir := listingDir(t)
+	url := startWebUIDir(t, dir, nil, nil, nil)
+
+	for _, method := range []string{"GET", "HEAD"} {
+		resp, _ := doRequest(t, method, url+"x.txt", nil)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"), method)
+	}
+	resp, _ := doRequest(t, "GET", url+"x.txt", browserHeaders)
+	assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"))
+	resp, body := doRequest(t, "GET", url+"x.txt", map[string]string{"Range": "bytes=1-"})
+	assert.Equal(t, http.StatusPartialContent, resp.StatusCode)
+	assert.Equal(t, "yz", body)
+	assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"))
+
+	// The copy is still good for as long as the file doesn't change
+	resp, _ = doRequest(t, "GET", url+"x.txt", nil)
+	modified := resp.Header.Get("Last-Modified")
+	require.NotEmpty(t, modified)
+	resp, body = doRequest(t, "GET", url+"x.txt", map[string]string{"If-Modified-Since": modified})
+	assert.Equal(t, http.StatusNotModified, resp.StatusCode)
+	assert.Empty(t, body)
+
+	// Not what isn't the content of a file
+	resp, _ = doRequest(t, "PROPFIND", url+"x.txt", map[string]string{"Depth": "0"})
+	assert.Empty(t, resp.Header.Get("Cache-Control"))
+
+	t.Run("OperatorHeader", func(t *testing.T) {
+		url := startWebUIDir(t, dir, func(opt *Options) {
+			opt.HTTP.ResponseHeaders = []string{"Cache-Control: max-age=60"}
+		}, nil, nil)
+		resp, _ := doRequest(t, "GET", url+"x.txt", nil)
+		assert.Equal(t, "max-age=60", resp.Header.Get("Cache-Control"))
+	})
+
+	t.Run("Disabled", func(t *testing.T) {
+		url := startWebUIDir(t, dir, nil, func(o *webui.Options) { o.Enabled = false }, nil)
+		resp, _ := doRequest(t, "GET", url+"x.txt", nil)
+		assert.Empty(t, resp.Header.Get("Cache-Control"), "as upstream")
+	})
+}
+
+// TestWebUIHeadLength checks a HEAD request from a browser, which accepts
+// gzip, is told the length of the file and not that of an empty gzip
+// stream
+func TestWebUIHeadLength(t *testing.T) {
+	dir := t.TempDir()
+	content := strings.Repeat("some text\n", 100)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "note.txt"), []byte(content), 0666))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0777))
+	url := startWebUIDir(t, dir, nil, nil, nil)
+	gzip := map[string]string{"Accept-Encoding": "gzip"}
+
+	resp, _ := doRequest(t, "HEAD", url+"note.txt", gzip)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, strconv.Itoa(len(content)), resp.Header.Get("Content-Length"))
+	assert.Empty(t, resp.Header.Get("Content-Encoding"))
+
+	// The page of a directory too
+	resp, body := doRequest(t, "GET", url+"d/", browserHeaders)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	resp, _ = doRequest(t, "HEAD", url+"d/", mergeHeaders(browserHeaders, gzip))
+	assert.Equal(t, strconv.Itoa(len(body)), resp.Header.Get("Content-Length"))
+	assert.Empty(t, resp.Header.Get("Content-Encoding"))
+
+	// A GET is still compressed
+	resp, _ = doRequest(t, "GET", url+"note.txt", gzip)
+	assert.Equal(t, "gzip", resp.Header.Get("Content-Encoding"))
 }
 
 // TestWebUIListingJSON checks ?json and the sort parameters
@@ -786,6 +918,51 @@ func TestMoveGuardBrowser(t *testing.T) {
 			assert.NoFileExists(t, filepath.Join(dir, "src.txt"))
 		})
 	}
+}
+
+// TestMoveCreatesParents checks a MOVE from a browser into directories
+// which don't exist creates them, as an upload does
+func TestMoveCreatesParents(t *testing.T) {
+	for _, base := range []string{"", "/pfx"} {
+		t.Run("BaseURL"+base, func(t *testing.T) {
+			dir := moveFixture(t)
+			url := startWebUIDir(t, dir, func(opt *Options) { opt.HTTP.BaseURL = base }, nil, nil)
+
+			resp, _ := send(t, "MOVE", url+"src.txt", "", withOrigin(map[string]string{"Destination": url + "a/b/moved.txt"}))
+			assert.Contains(t, []int{http.StatusCreated, http.StatusNoContent}, resp.StatusCode)
+			assert.Equal(t, "src", mustRead(t, filepath.Join(dir, "a", "b", "moved.txt")))
+			assert.NoFileExists(t, filepath.Join(dir, "src.txt"))
+
+			// A directory, with what is in it
+			resp, _ = send(t, "MOVE", url+"dst/", "", withOrigin(map[string]string{"Destination": url + "c/d/dst"}))
+			assert.Contains(t, []int{http.StatusCreated, http.StatusNoContent}, resp.StatusCode)
+			assert.Equal(t, "keep", mustRead(t, filepath.Join(dir, "c", "d", "dst", "keep.txt")))
+			assert.NoDirExists(t, filepath.Join(dir, "dst"))
+
+			// Nothing is created for a move which has nothing to move
+			resp, _ = send(t, "MOVE", url+"nope.txt", "", withOrigin(map[string]string{"Destination": url + "e/f/x.txt"}))
+			assert.GreaterOrEqual(t, resp.StatusCode, 400)
+			assert.NoDirExists(t, filepath.Join(dir, "e"))
+
+			// Nor by other clients, which get what upstream replies
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "again.txt"), []byte("again"), 0666))
+			resp, _ = send(t, "MOVE", url+"again.txt", "", map[string]string{"Destination": url + "g/h/x.txt"})
+			assert.GreaterOrEqual(t, resp.StatusCode, 400)
+			assert.NoDirExists(t, filepath.Join(dir, "g"))
+			assert.FileExists(t, filepath.Join(dir, "again.txt"))
+		})
+	}
+
+	t.Run("ReadOnly", func(t *testing.T) {
+		dir := moveFixture(t)
+		vfsOpt := vfscommon.Opt
+		vfsOpt.ReadOnly = true
+		url := startWebUIDir(t, dir, nil, nil, &vfsOpt)
+		resp, _ := send(t, "MOVE", url+"src.txt", "", withOrigin(map[string]string{"Destination": url + "a/b/moved.txt"}))
+		assert.GreaterOrEqual(t, resp.StatusCode, 400)
+		assert.NoDirExists(t, filepath.Join(dir, "a"))
+		assert.FileExists(t, filepath.Join(dir, "src.txt"))
+	})
 }
 
 // TestWebUIDavClientUnchanged checks requests without an Origin header get
@@ -2153,8 +2330,8 @@ func TestPublinkBoundaries(t *testing.T) {
 		assert.Equal(t, "no-referrer", resp.Header.Get("Referrer-Policy"))
 		data := jsonData(t, body)
 		assert.Equal(t, "Index", data.Kind)
-		assert.Equal(t, "/@public/"+pubTok+"/", data.URIPrefix)
-		assert.Equal(t, "/pub", data.Href)
+		assert.Equal(t, "/@public/"+pubTok+"/pub/", data.URIPrefix)
+		assert.Equal(t, "/", data.Href)
 		assert.True(t, data.DirExists)
 		assert.False(t, data.AllowUpload)
 		assert.False(t, data.AllowDelete)
@@ -2192,8 +2369,8 @@ func TestPublinkBoundaries(t *testing.T) {
 		// Below the link and sorted
 		_, body = doRequest(t, "GET", pub+"pub/sub/?json", nil)
 		data = jsonData(t, body)
-		assert.Equal(t, "/pub/sub", data.Href)
-		assert.Equal(t, "/@public/"+pubTok+"/", data.URIPrefix)
+		assert.Equal(t, "/sub", data.Href)
+		assert.Equal(t, "/@public/"+pubTok+"/pub/", data.URIPrefix)
 		assert.Equal(t, []string{"b.txt"}, names(data.Paths))
 		_, body = doRequest(t, "GET", pub+"pub/?json&sort=size&order=desc", nil)
 		assert.Equal(t, []string{"page.html", "v.mp4", "a.txt", "we ird#d", "sub"}, names(jsonData(t, body).Paths))
@@ -2258,8 +2435,8 @@ func TestPublinkBoundaries(t *testing.T) {
 		assert.Equal(t, "no-referrer", resp.Header.Get("Referrer-Policy"))
 		data := editData(t, body)
 		assert.Equal(t, "View", data.Kind)
-		assert.Equal(t, "/pub/a.txt", data.Href)
-		assert.Equal(t, "/", data.URIPrefix)
+		assert.Equal(t, "/a.txt", data.Href)
+		assert.Equal(t, "/@public/"+pubTok+"/pub/", data.URIPrefix)
 		assert.False(t, data.AllowUpload)
 		assert.False(t, data.AllowDelete)
 		assert.False(t, data.Auth)
@@ -2336,11 +2513,11 @@ func TestPublinkBoundaries(t *testing.T) {
 		assert.Equal(t, "/pfx/@public/"+tok+"/pub/", resp.Header.Get("Location"))
 		_, body = doRequest(t, "GET", pfx+"@public/"+tok+"/pub/?json", nil)
 		data := jsonData(t, body)
-		assert.Equal(t, "/pfx/@public/"+tok+"/", data.URIPrefix)
-		assert.Equal(t, "/pub", data.Href)
+		assert.Equal(t, "/pfx/@public/"+tok+"/pub/", data.URIPrefix)
+		assert.Equal(t, "/", data.Href)
 		assert.Equal(t, http.StatusOK, status("GET", pfx+"@public/"+tok+"/pub/?zip", nil))
 		_, body = doRequest(t, "GET", pfx+"@public/"+tok+"/pub/a.txt?view", nil)
-		assert.Equal(t, "/pfx/", editData(t, body).URIPrefix)
+		assert.Equal(t, "/pfx/@public/"+tok+"/pub/", editData(t, body).URIPrefix)
 
 		// Outside the base URL the router or the auth answers
 		root := strings.TrimSuffix(strings.TrimSuffix(pfx, "/"), "/pfx")
@@ -2466,6 +2643,80 @@ func TestPublinkBoundaries(t *testing.T) {
 		assert.False(t, jsonData(t, body).PublinkEnabled)
 		assert.NotContains(t, body, "publink_token")
 	})
+}
+
+// breadcrumbLinks returns the URLs which the page makes its breadcrumb of
+// from href and uriPrefix: the root, then each directory above the page
+func breadcrumbLinks(href, uriPrefix string) (links []string) {
+	if uriPrefix == "" {
+		return nil
+	}
+	links = append(links, uriPrefix)
+	parts := strings.Split(strings.Trim(href, "/"), "/")
+	link := uriPrefix
+	for _, part := range parts[:len(parts)-1] {
+		link += url.PathEscape(part) + "/"
+		links = append(links, strings.TrimSuffix(link, "/"))
+	}
+	return links
+}
+
+// TestPublinkBreadcrumb checks every link of the breadcrumb of a public
+// page is one which its token opens
+func TestPublinkBreadcrumb(t *testing.T) {
+	dir := publicFixture(t)
+	auth, withPaths := publicSetup("/pub")
+	url := startWebUIDir(t, dir, auth, withPaths, nil)
+	creds := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(testUser+":"+testPass))}
+	origin := strings.TrimSuffix(url, "/")
+	tok := tokensFor(t, url, creds)["pub"]
+	require.NotEmpty(t, tok)
+	pub := url + "@public/" + tok + "/"
+
+	follow := func(t *testing.T, href, uriPrefix string) {
+		links := breadcrumbLinks(href, uriPrefix)
+		require.NotEmpty(t, links)
+		for _, link := range links {
+			assert.True(t, strings.HasPrefix(link, "/@public/"+tok+"/pub"), "%s leaves what was shared", link)
+			resp, err := http.Get(origin + link)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode, link)
+		}
+	}
+
+	for _, page := range []string{"pub/", "pub/sub/", "pub/we%20ird%23d/"} {
+		_, body := doRequest(t, "GET", pub+page+"?json", nil)
+		data := jsonData(t, body)
+		assert.Equal(t, "/@public/"+tok+"/pub/", data.URIPrefix, page)
+		follow(t, data.Href, data.URIPrefix)
+	}
+	for _, page := range []string{"pub/a.txt?view", "pub/sub/b.txt?view", "pub/we%20ird%23d/c.txt?view"} {
+		_, body := doRequest(t, "GET", pub+page, nil)
+		data := editData(t, body)
+		assert.Equal(t, "/@public/"+tok+"/pub/", data.URIPrefix, page)
+		follow(t, data.Href, data.URIPrefix)
+	}
+	_, body := doRequest(t, "GET", pub+"pub/we%20ird%23d/c.txt?view", nil)
+	assert.Equal(t, "/we ird#d/c.txt", editData(t, body).Href)
+
+	// What the page linked before: the root of the server, which the token
+	// doesn't open
+	resp, _ := doRequest(t, "GET", pub, nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	// A file reached through a link is revalidated like any other
+	resp, _ = doRequest(t, "GET", pub+"pub/a.txt", nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"))
+
+	// A file shared alone has nowhere to lead to
+	fileTok := tokensFor(t, url+"pub/", creds)["a.txt"]
+	require.NotEmpty(t, fileTok)
+	_, body = doRequest(t, "GET", url+"@public/"+fileTok+"/pub/a.txt?view", nil)
+	data := editData(t, body)
+	assert.Equal(t, "/a.txt", data.Href)
+	assert.Empty(t, data.URIPrefix)
 }
 
 // tokensFor returns the public link tokens of the items in the root listing

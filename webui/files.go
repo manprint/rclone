@@ -41,9 +41,38 @@ func (u *UI) serveFileRaw(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS, 
 	if activeExts[strings.ToLower(path.Ext(remote))] {
 		w.Header().Set("Content-Security-Policy", "sandbox")
 	}
+	revalidate(w)
 	var modTime time.Time
 	if !VFS.Opt.NoModTime {
 		modTime = file.ModTime()
 	}
 	http.ServeContent(w, r, path.Base(remote), modTime, h)
+}
+
+// revalidate makes a browser check with the server before it uses the copy
+// it has of what is being served
+//
+// Left to itself a browser decides for how long a copy is fresh from the
+// age of the file, so one changed by another client would be shown, edited
+// and downloaded as it was: for days, if it was months old. The check
+// costs a 304 when the file hasn't changed, and it is what lets a player
+// keep the ranges it has downloaded.
+//
+// A Cache-Control set with --header is the operator's choice and is kept.
+func revalidate(w http.ResponseWriter) {
+	if header := w.Header(); header.Get("Cache-Control") == "" {
+		header.Set("Cache-Control", "no-cache")
+	}
+}
+
+// revalidateFile is revalidate for the GET or HEAD request of a file which
+// is served by the next handler
+func revalidateFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/") {
+		return
+	}
+	revalidate(w)
 }

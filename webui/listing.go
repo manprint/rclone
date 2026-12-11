@@ -91,15 +91,21 @@ func (u *UI) serveListing(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	node, err := u.lookups.stat(ctx, VFS, remote)
-	if errors.Is(err, vfs.ENOENT) {
-		return false
-	}
-	if err != nil {
+	exists := !errors.Is(err, vfs.ENOENT)
+	switch {
+	case !exists:
+		// A directory which doesn't exist yet has a page too, if it can be
+		// written: an upload creates the directories of its path, and the
+		// page is where the upload is made from. Whatever else is asked of
+		// it is not found.
+		if !isDir || VFS.Opt.ReadOnly || query.Has("zip") || query.Has("disk-stats") {
+			return false
+		}
+	case err != nil:
 		// Passing on would make the next handler repeat the lookup
 		vfsError(w, remote, err)
 		return true
-	}
-	if !node.IsDir() {
+	case !node.IsDir():
 		return false
 	}
 
@@ -125,6 +131,8 @@ func (u *UI) serveListing(w http.ResponseWriter, r *http.Request) bool {
 	)
 	needle := strings.ToLower(strings.TrimSpace(query.Get("q")))
 	switch {
+	case !exists:
+		items = []PathItem{}
 	case u.opt.Search && needle != "":
 		items, searchIncomplete = u.searchItems(ctx, VFS, node.(*vfs.Dir), remote, needle)
 		if items == nil {
@@ -163,7 +171,7 @@ func (u *UI) serveListing(w http.ResponseWriter, r *http.Request) bool {
 		AllowDelete:                   !VFS.Opt.ReadOnly && u.opt.AllowDelete,
 		AllowSearch:                   u.opt.Search,
 		AllowArchive:                  !u.cfg.DisableZip,
-		DirExists:                     true,
+		DirExists:                     exists,
 		Auth:                          u.cfg.UsingAuth(),
 		User:                          user,
 		Paths:                         items,

@@ -353,3 +353,28 @@ errore fatale invece di aspettare.
 Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti: i file del backend sono
 uguali su `main` e sul ramo. I test nuovi usano un server HTTP locale al posto di Gofile; `TestIntegration`,
 che usa un account vero, non è stato eseguito su questo commit.
+
+## 22. Release `v1.76.0-webui.6`
+
+Correzioni all'interfaccia web, trovate confrontandola con superdufs e misurando il player in Chrome e
+Firefox dietro un proxy che interrompe la rete ([uso.md](uso.md), "Player e streaming").
+
+Nel server: i file escono con `Cache-Control: no-cache`, anche dai link pubblici e con token (un browser
+mostrava un file com'era prima che un altro client lo cambiasse); un `HEAD` che accetta gzip riceve la
+lunghezza del file e non i 20 byte di un flusso gzip vuoto, che facevano riprendere un upload dall'offset
+sbagliato (il difetto è del middleware gzip upstream, ed è corretto in `webui/` senza toccare
+`webdav.go`); la cartella che non esiste ancora ha la sua pagina, dove si può caricare; un `MOVE` dal
+browser crea le cartelle di destinazione; il percorso in cima alla pagina di un link pubblico parte dalla
+cartella condivisa, mentre prima i suoi link portavano sopra di essa ed erano tutti `404`.
+
+Nella pagina, con gli asset di superdufs `002fbd1`: Firefox non resta più fermo dopo un errore di rete; un
+tentativo di riconnessione rimasto da un'interruzione non ricarica più un flusso che è ripartito da solo;
+il player chiede al server se c'è prima di ricaricare e ricarica lo stesso URL, così buffer e cache del
+browser sopravvivono all'interruzione; ritentare un upload su un file che esisteva già non accoda più al
+file vecchio; la posizione salvata non dirotta più uno spostamento fatto prima che arrivasse.
+
+Unire in un solo spostamento i clic ravvicinati sui pulsanti ±30 s è stato misurato e scartato: fa meno
+richieste ma arriva più tardi alla posizione finale (1310 ms contro 1090 con cinque clic).
+
+Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui` e di
+`cmd/serve/webdav` passano sul ramo, anche a interfaccia spenta.

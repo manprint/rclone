@@ -171,7 +171,8 @@ func (u *UI) servePatch(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS) bo
 	return true
 }
 
-// guardMove refuses a MOVE from a browser which would replace a directory
+// guardMove refuses a MOVE from a browser which would replace a directory,
+// and creates the directories of a destination which is new
 //
 // The UI doesn't ask for confirmation when moving onto a directory and
 // sends no Overwrite header, but the server then sets it to T which
@@ -188,6 +189,7 @@ func (u *UI) guardMove(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS) boo
 	node, err := u.lookups.stat(r.Context(), VFS, dst)
 	switch {
 	case errors.Is(err, vfs.ENOENT):
+		u.makeMoveParent(r, VFS, dst)
 		return false
 	case err != nil:
 		// The destination may be a directory which the move would delete
@@ -198,6 +200,31 @@ func (u *UI) guardMove(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS) boo
 		return true
 	}
 	return false
+}
+
+// makeMoveParent creates the directory which the destination dst of a MOVE
+// is in, and the ones above it, as an upload does for its file
+//
+// The UI asks for the new path of what it moves, and the user may well type
+// one in a directory which isn't there yet: the server refuses such a move.
+// Nothing is created for a move which is going to fail for want of a
+// source, and a directory which can't be created is left for the next
+// handler to report.
+func (u *UI) makeMoveParent(r *http.Request, VFS *vfs.VFS, dst string) {
+	parent := parentRemote(dst)
+	if parent == "" || u.cfg.CheckPath(r.URL.Path) != nil {
+		return
+	}
+	ctx := r.Context()
+	if _, err := u.lookups.stat(ctx, VFS, parent); !errors.Is(err, vfs.ENOENT) {
+		return
+	}
+	if _, _, found, err := u.statRemote(ctx, VFS, remoteFromPath(r.URL.Path)); err != nil || !found {
+		return
+	}
+	if err := VFS.MkdirAll(parent, 0777); err != nil {
+		fs.Debugf(parent, "webui: failed to create the directory to move into: %v", err)
+	}
 }
 
 // statRemote looks remote up in the VFS and, if the VFS doesn't know it, on

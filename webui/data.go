@@ -29,7 +29,7 @@ type PathItem struct {
 type IndexData struct {
 	Href                          string     `json:"href"`       // "/" + directory, without trailing slash or base URL
 	Kind                          string     `json:"kind"`       // "Index"
-	URIPrefix                     string     `json:"uri_prefix"` // base URL with leading and trailing slash
+	URIPrefix                     string     `json:"uri_prefix"` // URL of the root of the breadcrumb, with trailing slash: the base URL or, for a public link, what was shared
 	AllowUpload                   bool       `json:"allow_upload"`
 	AllowDelete                   bool       `json:"allow_delete"`
 	AllowSearch                   bool       `json:"allow_search"`
@@ -53,7 +53,7 @@ type IndexData struct {
 type EditData struct {
 	Href                             string  `json:"href"`       // "/" + file, without the base URL
 	Kind                             string  `json:"kind"`       // "Edit" or "View"
-	URIPrefix                        string  `json:"uri_prefix"` // base URL with leading and trailing slash
+	URIPrefix                        string  `json:"uri_prefix"` // as for IndexData, or empty for a file shared alone
 	AllowUpload                      bool    `json:"allow_upload"`
 	AllowDelete                      bool    `json:"allow_delete"`
 	Auth                             bool    `json:"auth"`

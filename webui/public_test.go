@@ -198,3 +198,57 @@ func TestPublicForbiddenWhenNotAllowed(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, do(h, "GET", "/@public/"+oldTok+"/old/missing").Code)
 	assert.Equal(t, http.StatusNotFound, do(h, "GET", "/@public/"+newTok+"/new/missing").Code)
 }
+
+// TestPubTokenRoot checks the token of a link tells what was shared with
+// it, whichever of the things below it is being opened
+func TestPubTokenRoot(t *testing.T) {
+	u := newTokenUI(t, Options{Secret: "one"}, nil)
+	for _, test := range []struct {
+		shared, remote string
+	}{
+		{"pub", "pub"},
+		{"pub", "pub/sub/f.txt"},
+		{"pub/sub", "pub/sub/f.txt"},
+		{"pub/a.txt", "pub/a.txt"},
+		{"", ""},
+		{"", "pub/sub"},
+	} {
+		root, ok := u.pubTokenRoot(u.pubToken(test.shared), test.remote)
+		assert.True(t, ok, "%q for %q", test.shared, test.remote)
+		assert.Equal(t, test.shared, root, "%q for %q", test.shared, test.remote)
+	}
+	_, ok := u.pubTokenRoot(u.pubToken("pub/sub"), "pub")
+	assert.False(t, ok)
+	_, ok = u.pubTokenRoot("bad", "pub")
+	assert.False(t, ok)
+}
+
+// TestPublicLocation checks the breadcrumb of the page of a public link
+// starts at what was shared, which is as far up as the link opens
+func TestPublicLocation(t *testing.T) {
+	for _, test := range []struct {
+		name, base, root, remote string
+		isDir                    bool
+		href, uriPrefix          string
+	}{
+		{"SharedDir", "/", "pub", "pub", true, "/", "/@public/TOK/pub/"},
+		{"Below", "/", "pub", "pub/sub/deep", true, "/sub/deep", "/@public/TOK/pub/"},
+		{"FileBelow", "/", "pub", "pub/sub/a.txt", false, "/sub/a.txt", "/@public/TOK/pub/"},
+		{"NestedShare", "/", "pub/sub", "pub/sub/deep", true, "/deep", "/@public/TOK/pub/sub/"},
+		{"SameNameBelow", "/", "pub", "pub/pub", true, "/pub", "/@public/TOK/pub/"},
+		{"FileAlone", "/", "pub/a.txt", "pub/a.txt", false, "/a.txt", ""},
+		{"RootShared", "/", "", "", true, "/", "/@public/TOK/"},
+		{"BelowRoot", "/", "", "pub/a.txt", false, "/pub/a.txt", "/@public/TOK/"},
+		{"BaseURL", "pfx", "pub", "pub/sub", true, "/sub", "/pfx/@public/TOK/pub/"},
+		{"Escaped", "/", "my dir/50%#?", "my dir/50%#?/x y", true, "/x y", "/@public/TOK/my%20dir/50%25%23%3F/"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			u := newTokenUI(t, Options{}, func(cfg *Config) {
+				cfg.BaseURL = func() string { return test.base }
+			})
+			href, uriPrefix := u.publicLocation("TOK", test.root, test.remote, test.isDir)
+			assert.Equal(t, test.href, href)
+			assert.Equal(t, test.uriPrefix, uriPrefix)
+		})
+	}
+}

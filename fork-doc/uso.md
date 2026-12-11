@@ -88,7 +88,8 @@ Note:
   `show_concurrent_uploads_settings` dei dati della pagina); la scelta è del browser e il server non ha
   limiti propri.
 - `--webui-player-max-retry`, `--webui-player-reconnect-interval`: sono passati al player della pagina
-  `?view`, che li usa per riconnettersi quando il flusso si interrompe.
+  `?view`, che li usa per riconnettersi quando il flusso si interrompe. `-1` come numero di tentativi
+  significa senza limite, `0` spegne la riconnessione. Vedi "Player e streaming".
 - `--webui-token-expiry`: un valore minore o uguale a zero fa scadere subito i token di download.
 - `--webui-resume-retention`: `0` conserva le posizioni di riproduzione per sempre.
 - `--webui-allow-delete`: vedi "Upload senza cancellazione"; vale solo con l'interfaccia attiva.
@@ -107,7 +108,7 @@ Note:
 | `--client-ca` | Conta come autenticazione (utente dal certificato), ma il TLS richiede un certificato client valido a ogni connessione: token di download e link pubblici funzionano solo per client che hanno già un certificato |
 | `--realm` | Realm dell'autenticazione Basic, usato anche dalla risposta a `LOGOUT` (default `rclone`) |
 | `--auth-proxy` | La VFS dipende dall'utente: i token di download e i link pubblici sono spenti (la pagina scarica con le credenziali del browser) |
-| `--vfs-cache-mode` | Con `off` o `minimal` un upload interrotto cancella il file parziale e la ripresa (`PATCH` append) non è disponibile; con `writes` o `full` il parziale è tenuto e l'upload riprende |
+| `--vfs-cache-mode` | Con `off` o `minimal` un upload interrotto cancella il file parziale e la ripresa (`PATCH` append) non è disponibile; con `writes` o `full` il parziale è tenuto e l'upload riprende. Solo `full` tiene in cache anche le letture: è la modalità per lo streaming da un remote di rete (vedi "Player e streaming") |
 | `--no-modtime` | Le date di modifica sono `0` e la pagina lascia vuota la colonna |
 | `--allow-origin` | Consente a un'altra origine il preflight CORS dei metodi di scrittura (vedi "Sicurezza") |
 | `--response-header` | Gli header impostati valgono anche per le risposte dell'interfaccia, compresi asset, download con token e link pubblici serviti senza credenziali |
@@ -126,6 +127,24 @@ Le pagine HTML escono con `Cache-Control: no-cache`, `X-Content-Type-Options: no
 `Content-Security-Policy` che vieta frame di altri siti, `object` e `base` esterni. Gli asset (`index.js`,
 `index.css`, `favicon.ico`, `overlay.js`) sono serviti sotto `/<baseurl>/__webui_<hash>__/` senza
 autenticazione, con cache immutabile: l'hash cambia a ogni modifica degli asset.
+
+I file sono serviti con `Cache-Control: no-cache`, anche dai link pubblici e dai link con token: il browser
+chiede conferma al server prima di usare la copia che ha, e la conferma è un `304` senza corpo se il file non
+è cambiato. Senza, il browser decide da solo per quanto tempo la copia vale, in base all'età del file, e
+mostra, modifica o scarica un file com'era prima che un altro client lo cambiasse. Un `Cache-Control`
+impostato con `--response-header` ha la precedenza. A interfaccia spenta le risposte restano quelle upstream.
+
+Un `HEAD` è servito come se il client non accettasse compressione. Il server comprime il testo, e a un `HEAD`
+con `Accept-Encoding: gzip` rispondeva con la lunghezza di un flusso gzip vuoto (`Content-Length: 20`) al
+posto di quella del file, per i file `text/*` e XML: è un difetto dell'upstream, che resta a interfaccia
+spenta.
+
+### Cartelle che non esistono ancora
+
+Un browser che apre l'URL, con slash finale, di una cartella che non esiste riceve la pagina vuota con
+l'avviso che la cartella sarà creata al primo upload (`dir_exists` falso nei dati; lo stesso con `?json`):
+l'upload crea le cartelle del suo percorso. Aprire la pagina non crea nulla. Con `--read-only`, per `?zip`
+e `?disk-stats`, senza slash finale e per i client che non sono browser la risposta resta `404`.
 
 ### Fallback per la riga di comando
 
@@ -176,6 +195,9 @@ spenta).
   `412 Destination folder exists`. La pagina non chiede conferma per le cartelle e l'upstream, in
   assenza di `Overwrite`, sovrascrive: senza questo controllo spostare un elemento su una cartella
   esistente la cancellerebbe con tutto il contenuto.
+- `MOVE` dal browser verso una cartella che non esiste la crea, con quelle sopra, come fa `PUT`
+  (upstream risponde `403`): la pagina chiede il nuovo percorso a mano, e chi sposta scrive spesso una
+  cartella nuova. Nulla è creato se l'origine non esiste.
 - `?edit` e `?view` su un file aprono l'editor o il player della pagina; un file è modificabile se non
   supera `--webui-edit-max-size` e i primi 1024 byte sono testo UTF-8 senza byte nulli.
 
@@ -326,7 +348,10 @@ vale per la cartella e per tutto il suo contenuto (non per le cartelle sopra né
 inizia allo stesso modo: il token di `pub` non vale per `pubx`). Il link a una cartella apre una pagina di
 sola lettura (niente upload, modifica, spostamento o cancellazione, né link da creare) con il suo contenuto
 e lo zip; il link a un file lo scarica, o con `?view` apre il player. Un link a una cartella senza slash finale
-è ridiretto con `302` alla forma con lo slash. Il browser invia di solito all'`@public` anche le credenziali
+è ridiretto con `302` alla forma con lo slash. Il percorso in cima alla pagina parte dalla cartella condivisa,
+che è il punto più alto aperto dal token: ogni suo link funziona per chi ha solo il link (`uri_prefix` nei
+dati è l'URL della cartella condivisa e `href` il percorso sotto di essa). La pagina `?view` di un file
+condiviso da solo mostra il nome e nessun link. Il browser invia di solito all'`@public` anche le credenziali
 che ha in cache: sono ignorate, e il link è servito comunque.
 
 Un link pubblico è permanente: non ha scadenza. Si revoca togliendo il percorso da
@@ -408,6 +433,45 @@ derivate dallo stesso segreto, e non si scambiano.
 Il package non scrive nel log chiavi né token. I log upstream riportano però il percorso delle richieste che
 arrivano all'autenticazione o al server WebDAV, per esempio un `PUT` a un URL `@public/<token>/...` (rifiutato
 con `401` e registrato come "Unauthorized request", oppure autenticato): il token è nel percorso.
+
+## Player e streaming
+
+Il player della pagina `?view` (video, audio e playlist) sposta la riproduzione con richieste `Range`, che
+il server soddisfa leggendo dal remote solo la parte chiesta. Chrome e Firefox conservano le parti già
+scaricate: tornare su un punto già visto non riscarica nulla (Firefox non fa nemmeno la richiesta; Chrome
+chiede conferma e riceve un `304`).
+
+Quando il flusso si interrompe il player riprende da solo dal punto in cui era:
+
+- prima di ogni tentativo chiede al server se c'è (`HEAD`); finché non risponde non ricarica nulla, così
+  il buffer e la cache del browser restano e la riproduzione riparte in un paio di secondi dal ritorno del
+  server;
+- ricarica lo stesso URL, e passa a un URL unico (`?t=…`, che salta la cache) solo se il server risponde e
+  il primo tentativo non è bastato;
+- si accorge anche di una riproduzione ferma senza errore: dopo un guasto di rete Firefox finisce il
+  buffer e resta fermo dichiarandosi in riproduzione;
+- i tentativi sono distanziati di `--webui-player-reconnect-interval` secondi, al massimo
+  `--webui-player-max-retry` (`-1` senza limite, `0` nessuna riconnessione).
+
+### Cache VFS per lo streaming
+
+Con un remote di rete la latenza di uno spostamento è quella del remote. Senza cache delle letture
+(`--vfs-cache-mode off`, `minimal` o `writes`) ogni richiesta del browser apre una lettura sul remote, e
+quelle che non partono dall'inizio del file ne aprono due. Con `full` le parti lette restano su disco:
+gli spostamenti verso zone già lette non toccano il remote e gli altri fanno una richiesta sola.
+
+Misurato con un remote WebDAV a 700 ms per richiesta, file di 466 MB, Chrome a 24 Mbit/s:
+
+| Spostamento | `off` | `full` |
+|---|---:|---:|
+| +30 s | 1836 ms | 463 ms |
+| salto a 600 s | 2882 ms | 805 ms |
+| 3 clic su −30 s | 2964 ms | 218 ms |
+| ritorno su una zona già vista | 48 ms | 47 ms |
+
+`--vfs-cache-mode full` è quindi la scelta per servire video da un remote di rete; lo spazio su disco si
+limita con `--vfs-cache-max-size` e `--vfs-cache-max-age`. Per una cartella locale la modalità non cambia
+la velocità di lettura.
 
 ## Remote lenti o irraggiungibili
 

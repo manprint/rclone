@@ -57,14 +57,43 @@ func (u *UI) pubToken(remote string) string {
 // checkPubToken reports whether tok is the token of the remote or of one of
 // the directories above it, up to the root
 func (u *UI) checkPubToken(tok, remote string) bool {
+	_, ok := u.pubTokenRoot(tok, remote)
+	return ok
+}
+
+// pubTokenRoot returns what tok is the token of, the remote or one of the
+// directories above it up to the root, and whether it is the token of any
+// of them
+func (u *UI) pubTokenRoot(tok, remote string) (root string, ok bool) {
 	for p := remote; ; p = parentRemote(p) {
 		if hmac.Equal([]byte(tok), []byte(u.pubToken(p))) {
-			return true
+			return p, true
 		}
 		if p == "" {
-			return false
+			return "", false
 		}
 	}
+}
+
+// publicLocation returns the href and URI prefix for the page of the
+// remote, a directory if isDir is set, which is reached with the token tok
+// of root
+//
+// The page builds its breadcrumb from the two: the URI prefix is the URL
+// its root leads to, and the href the path below it. On these pages the
+// root is what was shared, as the token opens nothing above it: a link to
+// anywhere higher would be a 404. A file shared alone has no directory to
+// lead to, which the empty prefix tells the page.
+func (u *UI) publicLocation(tok, root, remote string, isDir bool) (href, uriPrefix string) {
+	if !isDir && root == remote {
+		return "/" + path.Base(remote), ""
+	}
+	shared := url.URL{Path: u.baseSlash() + publicName + tok + "/" + root}
+	uriPrefix = shared.EscapedPath()
+	if root != "" {
+		uriPrefix += "/"
+	}
+	return "/" + strings.TrimPrefix(strings.TrimPrefix(remote, root), "/"), uriPrefix
 }
 
 // parentRemote returns the remote of the directory holding the remote,
@@ -133,7 +162,8 @@ func (u *UI) servePublic(w http.ResponseWriter, r *http.Request, rest string) {
 		notFound()
 		return
 	}
-	if !u.checkPubToken(tok, remote) {
+	root, ok := u.pubTokenRoot(tok, remote)
+	if !ok {
 		notFound()
 		return
 	}
@@ -164,9 +194,9 @@ func (u *UI) servePublic(w http.ResponseWriter, r *http.Request, rest string) {
 			notFound()
 			return
 		}
-		u.servePublicFile(w, r, VFS, n, remote)
+		u.servePublicFile(w, r, VFS, n, remote, tok, root)
 	case *vfs.Dir:
-		u.servePublicDir(w, r, VFS, n, remote, tok, !strings.HasSuffix(p, "/"))
+		u.servePublicDir(w, r, VFS, n, remote, tok, root, !strings.HasSuffix(p, "/"))
 	default:
 		notFound()
 	}
@@ -177,19 +207,21 @@ func hasResumeQuery(query url.Values) bool {
 	return query.Has("resume-get") || query.Has("resume-save") || query.Has("resume-clear")
 }
 
-// servePublicFile replies with the file remote, file, of the VFS: its
-// player page, the playback resume API or its content
-func (u *UI) servePublicFile(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS, file *vfs.File, remote string) {
+// servePublicFile replies with the file remote, file, of the VFS, reached
+// with the token tok of root: its player page, the playback resume API or
+// its content
+func (u *UI) servePublicFile(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS, file *vfs.File, remote, tok, root string) {
 	query := r.URL.Query()
 	switch {
 	case hasResumeQuery(query):
 		// This writes only the store of playback positions
 		u.serveResumeRemote(w, r, remote)
 	case query.Has("view"):
+		href, uriPrefix := u.publicLocation(tok, root, remote, false)
 		data := EditData{
-			Href:                             "/" + remote,
+			Href:                             href,
 			Kind:                             kindView,
-			URIPrefix:                        u.baseSlash(),
+			URIPrefix:                        uriPrefix,
 			Editable:                         u.editable(file),
 			ResilientPlayerMaxRetry:          u.opt.PlayerMaxRetry,
 			ResilientPlayerReconnectInterval: u.opt.PlayerReconnectInterval,
@@ -201,9 +233,9 @@ func (u *UI) servePublicFile(w http.ResponseWriter, r *http.Request, VFS *vfs.VF
 }
 
 // servePublicDir replies for the directory remote, dir, of the VFS reached
-// with the token tok: a redirect to the URL with a slash if noSlash is set,
+// with the token tok of root: a redirect to the URL with a slash if noSlash is set,
 // else a zip of it or its read-only page, or JSON for the page
-func (u *UI) servePublicDir(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS, dir *vfs.Dir, remote, tok string, noSlash bool) {
+func (u *UI) servePublicDir(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS, dir *vfs.Dir, remote, tok, root string, noSlash bool) {
 	query := r.URL.Query()
 	switch {
 	case hasResumeQuery(query):
@@ -245,10 +277,11 @@ func (u *UI) servePublicDir(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS
 	}
 	u.fillDirCounts(r.Context(), nodes, items)
 	sortPathItems(items, query.Get("sort"), query.Get("order"), query.Has("sort"))
+	href, uriPrefix := u.publicLocation(tok, root, remote, true)
 	data := IndexData{
-		Href:         "/" + remote,
+		Href:         href,
 		Kind:         "Index",
-		URIPrefix:    u.baseSlash() + publicName + tok + "/",
+		URIPrefix:    uriPrefix,
 		AllowArchive: !u.cfg.DisableZip,
 		DirExists:    true,
 		Paths:        items,

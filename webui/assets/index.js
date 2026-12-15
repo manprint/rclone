@@ -2105,8 +2105,6 @@ function setupResilientVideoPlayer() {
 
   let retryCount      = 0;
   let retryTimeout    = null;
-  let stalledTimeout  = null;  // A: stalled guard
-  let bufferWatchdog  = null;  // E: buffer watchdog
   let savedPosition   = 0;
   let wasPlaying      = false;
   let isRecovering    = false;
@@ -2124,10 +2122,6 @@ function setupResilientVideoPlayer() {
   let mediaUrl        = baseVideoUrl;
   let freshUrlNext    = false;
   let recoveredAt     = null;  // position the last reload resumed from
-
-  // E: last buffered-ahead snapshot for watchdog comparison
-  let lastBufferedEnd = 0;
-  let lastBufferedCheck = 0;
 
   let videoPath = baseVideoUrl.startsWith("/")
     ? baseVideoUrl
@@ -2235,26 +2229,26 @@ function setupResilientVideoPlayer() {
     else if (!recoveryCleanup) { clearTimeout(retryTimeout); recoverPlayback(); }
   });
 
+  const buffering = trackVideoBuffering(video, () => wasPlaying && !isRecovering,
+    () => triggerRecovery({ immediate: true }));
+
   video.addEventListener("play",  () => { wasPlaying = true; autoPaused = false; });
   video.addEventListener("pause", () => {
     autoPaused = document.hidden && wasPlaying;
     wasPlaying = false;
-    clearStalledTimeout(); // A: cancel any pending stalled recovery
+    buffering.reset();
     if (video.currentTime > 0 && !video.ended) {
       saveResumePosition(resumeApiPath, video.currentTime, video.duration);
     }
   });
-  video.addEventListener("waiting", () => {
-    if (!isRecovering && wasPlaying && !video.ended) autoplayIntent = true;
-  });
-  // F: reset retryCount only when playback is actually running (not just on play call)
+  // Reset retryCount only when playback is actually running (not just on play call)
   const playbackRunning = () => {
     wasPlaying = true;
     isRecovering = false;
     autoplayIntent = false; // clear intent — playback confirmed running
     autoPaused = false;
     retryCount = 0;
-    clearStalledTimeout(); // A: playback resumed — cancel any pending stalled guard
+    buffering.reset();
     // The browser often resumes by itself while a reconnection is still
     // scheduled. Left armed, that one reloaded the stream which had just come
     // back, and left it paused: the play intent was cleared above.
@@ -2264,7 +2258,10 @@ function setupResilientVideoPlayer() {
     hideVideoMessage();
   };
   video.addEventListener("playing", playbackRunning);
-  video.addEventListener("ended", () => { clearResumePosition(resumeApiPath); });
+  video.addEventListener("ended", () => {
+    buffering.reset();
+    clearResumePosition(resumeApiPath);
+  });
 
   // Filter spurious / fatal error events. Safari fires `error` on src reassignment,
   // user/UA aborts, and decode hiccups; treating all of them as "lost connection"
@@ -2275,25 +2272,17 @@ function setupResilientVideoPlayer() {
     if (!err || err.code === MediaError.MEDIA_ERR_ABORTED) return;
     if (err.code === MediaError.MEDIA_ERR_DECODE ||
         err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+      buffering.reset();
       showVideoMessage("Playback error: media cannot be decoded.");
       return;
     }
     triggerRecovery();
   });
 
-  // A: stalled guard — wait 15s before triggering recovery to avoid false positives
-  // on slow connections that are still buffering normally.
-  video.addEventListener("stalled", () => {
-    if (!isRecovering && wasPlaying && !stalledTimeout) {
-      autoplayIntent = true;
-      stalledTimeout = setTimeout(() => {
-        stalledTimeout = null;
-        if (!isRecovering && wasPlaying) triggerRecovery();
-      }, 15000);
-    }
-  });
-
   window.addEventListener("online", () => {
+    // An interface change isn't a media failure. Let a buffering video
+    // continue unless we're already recovering from a failure.
+    if (!isRecovering && !video.error && !video.paused && video.readyState < 3) return;
     if (autoplayIntent || wasPlaying || isRecovering) {
       const forceRecovery = autoplayIntent || isRecovering;
       if (!forceRecovery && progress.healthy()) return;
@@ -2322,40 +2311,12 @@ function setupResilientVideoPlayer() {
         retryCount = 0;
         triggerRecovery();
       });
-    } else if (video.paused || video.readyState < 3) {
+    } else if (video.paused) {
       autoplayIntent = true;
       retryCount = 0;
       triggerRecovery();
     }
   });
-
-  // E: buffer watchdog — polls every 10s while playing; if buffered-ahead hasn't grown
-  // and we're within 5s of the buffer edge, the stream is silently stuck → recover.
-  bufferWatchdog = setInterval(() => {
-    if (!wasPlaying || isRecovering || video.paused || video.ended) return;
-    // Still frozen, whatever became of the recovery started when it froze
-    if (progress.frozen()) { triggerRecovery({ immediate: true }); return; }
-    const buf = video.buffered;
-    if (!buf || buf.length === 0) return;
-    const bufferedEnd = buf.end(buf.length - 1);
-    const ahead = bufferedEnd - video.currentTime;
-    const now = Date.now();
-    // If buffer has grown since last check, all good — update snapshot and continue.
-    if (bufferedEnd > lastBufferedEnd + 0.5) {
-      lastBufferedEnd = bufferedEnd;
-      lastBufferedCheck = now;
-      return;
-    }
-    // Buffer not growing. If we're within 5s of the edge and it's been stagnant
-    // for at least 20s, the stream is silently stuck.
-    if (ahead < 5 && (now - lastBufferedCheck) > 20000) {
-      triggerRecovery();
-    }
-  }, 10000);
-
-  function clearStalledTimeout() {
-    if (stalledTimeout) { clearTimeout(stalledTimeout); stalledTimeout = null; }
-  }
 
   function cancelRecoveryAttempt() {
     if (recoveryCleanup) { recoveryCleanup(); recoveryCleanup = null; }
@@ -2381,7 +2342,7 @@ function setupResilientVideoPlayer() {
       if (Math.abs(savedPosition - recoveredAt) < RECOVERY_PROGRESS_SECONDS) freshUrlNext = true;
       recoveredAt = null;
     }
-    clearStalledTimeout();
+    buffering.clearMessage();
     clearTimeout(retryTimeout);
     isRecovering = true;
     retryCount++;
@@ -2467,9 +2428,7 @@ function setupResilientVideoPlayer() {
         freshUrlNext = false;
         mediaUrl = baseVideoUrl + "?t=" + Date.now();
       }
-      // Reset buffer watchdog snapshot so it doesn't immediately re-fire after recovery
-      lastBufferedEnd = 0;
-      lastBufferedCheck = Date.now();
+      buffering.reset();
       video.src = mediaUrl;
       video.load();
       video.addEventListener("canplay", onCanPlay, { once: true });
@@ -2517,11 +2476,10 @@ function setupResilientVideoPlayer() {
 
   window.addEventListener("beforeunload", () => {
     clearTimeout(retryTimeout);
-    clearStalledTimeout();
+    buffering.stop();
     cancelRecoveryAttempt();
     progress.stop();
     if (saveInterval) clearInterval(saveInterval);
-    clearInterval(bufferWatchdog);
     if (audioCtx) audioCtx.close();
     if (video.currentTime > 0 && !video.ended) {
       sendResumeBeacon(resumeApiPath, video.currentTime, video.duration);
@@ -2585,6 +2543,77 @@ function trackPlaybackProgress(media, onFrozen) {
     frozen: () => claimsToPlay() && frozen,
     stop: () => clearInterval(timer),
   };
+}
+
+/**
+ * Watches an unpaused video that has run out of data, independently of
+ * stalled/waiting events: those do not say whether the request has failed.
+ */
+function trackVideoBuffering(video, shouldWatch, onTimeout) {
+  const idleLimit = 30000;
+  const totalLimit = 45000;
+  const rangeTolerance = 0.05;
+  let lastTick = Date.now();
+  let lastPosition = video.currentTime;
+  let bufferedEnd = 0;
+  let idleMs = 0;
+  let totalMs = 0;
+  let timedOut = false;
+  let showing = false;
+
+  function clearMessage() {
+    if (showing) hideVideoMessage();
+    showing = false;
+  }
+
+  function reset() {
+    bufferedEnd = idleMs = totalMs = 0;
+    timedOut = false;
+    clearMessage();
+  }
+
+  const timer = setInterval(() => {
+    const now = Date.now();
+    // Don't count suspended/throttled time as time spent stalled.
+    const elapsed = Math.max(0, Math.min(now - lastTick, 2 * PROGRESS_SAMPLE_MS));
+    lastTick = now;
+    const position = video.currentTime;
+    const moved = position !== lastPosition;
+    lastPosition = position;
+    if (!shouldWatch() || video.error || video.paused || video.ended || video.seeking ||
+        document.hidden || video.playbackRate === 0 || video.readyState >= 3 || moved) {
+      reset();
+      return;
+    }
+    if (timedOut) return;
+
+    const ranges = video.buffered;
+    let end = position;
+    // A range buffered after a gap cannot advance playback from here.
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) > position + rangeTolerance) break;
+      if (ranges.end(i) > position) { end = ranges.end(i); break; }
+    }
+    if (!showing) {
+      bufferedEnd = end;
+      showing = true;
+      showVideoMessage("Buffering…");
+    }
+    totalMs += elapsed;
+    if (end > bufferedEnd + rangeTolerance) {
+      bufferedEnd = end;
+      idleMs = 0;
+    } else {
+      idleMs += elapsed;
+    }
+    if (idleMs >= idleLimit || totalMs >= totalLimit) {
+      timedOut = true;
+      clearMessage();
+      onTimeout();
+    }
+  }, PROGRESS_SAMPLE_MS);
+
+  return { reset, clearMessage, stop() { clearInterval(timer); reset(); } };
 }
 
 /**
@@ -3156,8 +3185,6 @@ function setupPlaylistPlayer(currentUrl) {
   let wasPlaying = false;
   let retryCount = 0;
   let retryTimeout = null;
-  let stalledTimer = null;
-  let bufferWatchdog = null;
   let isRecovering = false;
   let autoplayIntent = false;
   let autoPaused = false;
@@ -3170,9 +3197,9 @@ function setupPlaylistPlayer(currentUrl) {
   let recoveredAt = null;  // position the last reload resumed from
   let suppressResumeSave = false;
   let loadSequence = 0;
-  let lastBufferedEnd = 0;
-  let lastBufferedCheck = 0;
   let syncPlaylistBoost = () => {};
+  const buffering = trackVideoBuffering(video, () => wasPlaying && !isRecovering && !suppressResumeSave,
+    () => triggerRecovery({ immediate: true }));
   // Guards against endless skip-cycling when every file in the list is broken
   let consecutiveSkips = 0;
 
@@ -3194,15 +3221,6 @@ function setupPlaylistPlayer(currentUrl) {
     updatePlaylistStorage();
   }
 
-  function resetBufferWatchdog() {
-    lastBufferedEnd = 0;
-    lastBufferedCheck = Date.now();
-  }
-
-  function clearStalled() {
-    if (stalledTimer) { clearTimeout(stalledTimer); stalledTimer = null; }
-  }
-
   function cancelRecoveryAttempt() {
     if (recoveryCleanup) { recoveryCleanup(); recoveryCleanup = null; }
   }
@@ -3217,14 +3235,13 @@ function setupPlaylistPlayer(currentUrl) {
     // Track change aborts any recovery in progress and resets its state
     cancelRecoveryAttempt();
     clearTimeout(retryTimeout);
-    clearStalled();
+    buffering.reset();
     suppressResumeSave = true;
     isRecovering = false;
     autoplayIntent = false;
     autoPaused = false;
     savedPosition = 0;
     retryCount = 0;
-    resetBufferWatchdog();
     hideVideoMessage();
     // No cache-buster here. A track change is an ordinary navigation, and a
     // unique URL means the browser can never reuse what it already has: going
@@ -3333,7 +3350,6 @@ function setupPlaylistPlayer(currentUrl) {
   video.addEventListener("play", () => { wasPlaying = true; autoPaused = false; });
   video.addEventListener("loadedmetadata", () => {
     suppressResumeSave = false;
-    resetBufferWatchdog();
   });
   // Reset retryCount only when playback is actually running — the `play` event
   // fires on every play() call even if the attempt then fails, which would
@@ -3346,7 +3362,7 @@ function setupPlaylistPlayer(currentUrl) {
     autoPaused = false;
     retryCount = 0;
     consecutiveSkips = 0;
-    clearStalled();
+    buffering.reset();
     // A reconnection still scheduled would reload the stream which has just
     // come back by itself (see the resilient player)
     clearTimeout(retryTimeout);
@@ -3358,18 +3374,16 @@ function setupPlaylistPlayer(currentUrl) {
   video.addEventListener("pause", () => {
     autoPaused = document.hidden && wasPlaying;
     wasPlaying = false;
-    clearStalled();
+    buffering.reset();
     if (!resumeEnabled || suppressResumeSave || isRecovering) return;
     if (video.currentTime > 0 && !video.ended) {
       markCurrentTrackResumable();
       saveResumePosition(getTrackUrl(), video.currentTime, video.duration);
     }
   });
-  video.addEventListener("waiting", () => {
-    if (!isRecovering && wasPlaying && !video.ended) autoplayIntent = true;
-  });
 
   video.addEventListener("ended", () => {
+    buffering.reset();
     resumeOnLoad = false;
     updatePlaylistStorage();
     if (resumeEnabled) clearResumePosition(getTrackUrl());
@@ -3388,6 +3402,7 @@ function setupPlaylistPlayer(currentUrl) {
     if (!err || err.code === MediaError.MEDIA_ERR_ABORTED) return;
     if (err.code === MediaError.MEDIA_ERR_DECODE ||
         err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+      buffering.reset();
       // Broken/unsupported file must not block the playlist — skip it
       consecutiveSkips++;
       if (files.length > 1 && currentMode !== "single" && consecutiveSkips < files.length) {
@@ -3402,35 +3417,8 @@ function setupPlaylistPlayer(currentUrl) {
     triggerRecovery();
   });
 
-  video.addEventListener("stalled", () => {
-    if (!isRecovering && wasPlaying && !stalledTimer) {
-      autoplayIntent = true;
-      stalledTimer = setTimeout(() => {
-        stalledTimer = null;
-        if (!isRecovering && wasPlaying) triggerRecovery();
-      }, 15000);
-    }
-  });
-
-  bufferWatchdog = setInterval(() => {
-    if (suppressResumeSave || !wasPlaying || isRecovering || video.paused || video.ended) return;
-    if (progress.frozen()) { triggerRecovery({ immediate: true }); return; }
-    const buf = video.buffered;
-    if (!buf || buf.length === 0) return;
-    const bufferedEnd = buf.end(buf.length - 1);
-    const ahead = bufferedEnd - video.currentTime;
-    const now = Date.now();
-    if (bufferedEnd > lastBufferedEnd + 0.5) {
-      lastBufferedEnd = bufferedEnd;
-      lastBufferedCheck = now;
-      return;
-    }
-    if (ahead < 5 && (now - lastBufferedCheck) > 20000) {
-      triggerRecovery();
-    }
-  }, 10000);
-
   window.addEventListener("online", () => {
+    if (!isRecovering && !video.error && !video.paused && video.readyState < 3) return;
     if (autoplayIntent || wasPlaying || isRecovering) {
       const forceRecovery = autoplayIntent || isRecovering;
       if (!forceRecovery && progress.healthy()) return;
@@ -3454,7 +3442,7 @@ function setupPlaylistPlayer(currentUrl) {
         retryCount = 0;
         triggerRecovery();
       });
-    } else if (video.paused || video.readyState < 3) {
+    } else if (video.paused) {
       autoplayIntent = true;
       retryCount = 0;
       triggerRecovery();
@@ -3471,7 +3459,7 @@ function setupPlaylistPlayer(currentUrl) {
       if (Math.abs(savedPosition - recoveredAt) < RECOVERY_PROGRESS_SECONDS) freshUrlNext = true;
       recoveredAt = null;
     }
-    clearStalled();
+    buffering.clearMessage();
     clearTimeout(retryTimeout);
     isRecovering = true;
     retryCount++;
@@ -3538,7 +3526,7 @@ function setupPlaylistPlayer(currentUrl) {
         mediaUrl = files[currentIndex].url + "?t=" + Date.now();
       }
       suppressResumeSave = true;
-      resetBufferWatchdog();
+      buffering.reset();
       video.src = mediaUrl;
       video.load();
       video.addEventListener("canplay", onCanPlay, { once: true });
@@ -3610,11 +3598,10 @@ function setupPlaylistPlayer(currentUrl) {
   // Cleanup
   window.addEventListener("beforeunload", () => {
     clearTimeout(retryTimeout);
-    clearStalled();
+    buffering.stop();
     cancelRecoveryAttempt();
     progress.stop();
     clearInterval(saveInterval);
-    clearInterval(bufferWatchdog);
     if (resumeEnabled && video.currentTime > 0 && !video.ended) {
       resumeOnLoad = true;
       updatePlaylistStorage();

@@ -441,6 +441,10 @@ il server soddisfa leggendo dal remote solo la parte chiesta. Chrome e Firefox c
 scaricate: tornare su un punto già visto non riscarica nulla (Firefox non fa nemmeno la richiesta; Chrome
 chiede conferma e riceve un `304`).
 
+Se un video è fermo perché aspetta dati, il player mostra `Buffering…` e lascia al browser il tempo di
+ripartire. Senza un errore di rete, avvia il recupero dopo circa 30 s senza crescita del buffer utilizzabile,
+o dopo circa 45 s complessivi anche se il buffer cresce. Un errore di rete esplicito non aspetta queste soglie.
+
 Quando il flusso si interrompe il player riprende da solo dal punto in cui era:
 
 - prima di ogni tentativo chiede al server se c'è (`HEAD`); finché non risponde non ricarica nulla, così

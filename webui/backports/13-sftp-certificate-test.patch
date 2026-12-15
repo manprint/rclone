@@ -1,0 +1,29 @@
+From 0148c8ab9f8fe778fa5eb8de038dc5e66d7ee2a9 Mon Sep 17 00:00:00 2001
+From: Fabio <fabio@git.it>
+Date: Tue, 15 Dec 2026 04:20:51 +0100
+Subject: [PATCH] sftp: keep the host certificate test valid with newer
+ x/crypto
+
+---
+ backend/sftp/sftp_internal_test.go | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/backend/sftp/sftp_internal_test.go b/backend/sftp/sftp_internal_test.go
+index 267ffd4d5..9843b4f06 100644
+--- a/backend/sftp/sftp_internal_test.go
++++ b/backend/sftp/sftp_internal_test.go
+@@ -296,7 +296,10 @@ func TestParseHostKeysField(t *testing.T) {
+ 		require.NoError(t, err)
+ 		signer, err := ssh.NewSignerFromKey(priv)
+ 		require.NoError(t, err)
+-		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity}
++		cert := &ssh.Certificate{
++			Key: signer.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity,
++			ValidPrincipals: []string{"example.com"},
++		}
+ 		require.NoError(t, cert.SignCert(rand.Reader, signer))
+ 		entry := cert.Type() + " " + base64.StdEncoding.EncodeToString(cert.Marshal())
+ 		_, err = parseHostKeysField(fs.CommaSepList{entry})
+-- 
+2.43.0
+

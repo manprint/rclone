@@ -2232,6 +2232,18 @@ function setupResilientVideoPlayer() {
   const buffering = trackVideoBuffering(video, () => wasPlaying && !isRecovering,
     () => triggerRecovery({ immediate: true }));
 
+  let lastRefresh = -Infinity;
+  const downloadWatch = trackDownloadStall(video, () => wasPlaying && !isRecovering, refreshStream);
+
+  function refreshStream(stalledEnd) {
+    if (isRecovering || maxRetry === 0 || Date.now() - lastRefresh < STREAM_REFRESH_COOLDOWN_MS) return;
+    lastRefresh = Date.now();
+    autoplayIntent = true;
+    isRecovering = true;
+    clearTimeout(retryTimeout);
+    recoverPlayback(stalledEnd);
+  }
+
   video.addEventListener("play",  () => { wasPlaying = true; autoPaused = false; });
   video.addEventListener("pause", () => {
     autoPaused = document.hidden && wasPlaying;
@@ -2367,12 +2379,13 @@ function setupResilientVideoPlayer() {
   // nothing, which made every seek back after a recovery download the data a
   // second time. It remains the fallback for when the server answers and the
   // URL already loaded still does not play (freshUrlNext).
-  function recoverPlayback() {
+  function recoverPlayback(refreshFrom = null, probesLeft = 1) {
     // Playback came back by itself while this attempt was scheduled, with a
     // `playing` event or, when it had never really stopped, without one
     if (!isRecovering) return;
-    if (progress.healthy()) { playbackRunning(); return; }
-    const targetTime     = savedPosition;
+    const refresh = refreshFrom !== null;
+    if (!refresh && progress.healthy()) { playbackRunning(); return; }
+    let targetTime       = savedPosition;
     // Use autoplayIntent, not wasPlaying — wasPlaying is unreliable here because
     // the browser fires pause when video.src is reassigned during recovery.
     const shouldAutoplay = autoplayIntent;
@@ -2397,8 +2410,23 @@ function setupResilientVideoPlayer() {
       clearTimeout(attemptTimer);
     };
 
+    const leave = () => {
+      autoplayIntent = false;
+      succeed();
+    };
+
     const fail = (immediate = false) => {
       if (over) return;
+      if (refresh && !reloaded && !video.error && (video.paused || progress.healthy())) {
+        if (immediate && probesLeft > 0 && !video.paused) {
+          cleanup();
+          recoveryCleanup = null;
+          recoverPlayback(refreshFrom, probesLeft - 1);
+        } else {
+          leave();
+        }
+        return;
+      }
       cleanup();
       recoveryCleanup = null;
       isRecovering = false;
@@ -2419,10 +2447,20 @@ function setupResilientVideoPlayer() {
     // Keep attempts spaced by the configured reconnect interval in that case.
     const armAttemptTimer = () => {
       clearTimeout(attemptTimer);
-      attemptTimer = setTimeout(() => fail(true), reconnectIntervalMs);
+      attemptTimer = setTimeout(() => fail(true),
+        refresh && !reloaded ? REFRESH_PROBE_MS : reconnectIntervalMs);
     };
 
     const reload = () => {
+      if (refresh) {
+        if (!video.error && (video.paused ||
+            bufferedEndFrom(video, video.currentTime) > refreshFrom + BUFFER_RANGE_TOLERANCE)) {
+          leave();
+          return;
+        }
+        targetTime = video.currentTime;
+        showVideoMessage("Reconnecting…");
+      }
       reloaded = true;
       if (freshUrlNext) {
         freshUrlNext = false;
@@ -2479,6 +2517,7 @@ function setupResilientVideoPlayer() {
     buffering.stop();
     cancelRecoveryAttempt();
     progress.stop();
+    downloadWatch.stop();
     if (saveInterval) clearInterval(saveInterval);
     if (audioCtx) audioCtx.close();
     if (video.currentTime > 0 && !video.ended) {
@@ -2498,6 +2537,12 @@ const PLAYBACK_FROZEN_MS = 8000;
 const PLAYBACK_FAILED_MS = 2000;
 // Playback which gets this far from where a reload resumed it was really back
 const RECOVERY_PROGRESS_SECONDS = 5;
+const BUFFER_RANGE_TOLERANCE = 0.05;
+const DOWNLOAD_STALL_MS = 6000;
+const DOWNLOAD_STALL_MAX_AHEAD_SECONDS = 20;
+const STREAM_REFRESH_COOLDOWN_MS = 60000;
+const REFRESH_PROBE_MS = 5000;
+const MEDIA_NETWORK_LOADING = 2;
 
 /**
  * Follows the position of a media element to tell a stream which plays from
@@ -2552,7 +2597,6 @@ function trackPlaybackProgress(media, onFrozen) {
 function trackVideoBuffering(video, shouldWatch, onTimeout) {
   const idleLimit = 30000;
   const totalLimit = 45000;
-  const rangeTolerance = 0.05;
   let lastTick = Date.now();
   let lastPosition = video.currentTime;
   let bufferedEnd = 0;
@@ -2587,20 +2631,14 @@ function trackVideoBuffering(video, shouldWatch, onTimeout) {
     }
     if (timedOut) return;
 
-    const ranges = video.buffered;
-    let end = position;
-    // A range buffered after a gap cannot advance playback from here.
-    for (let i = 0; i < ranges.length; i++) {
-      if (ranges.start(i) > position + rangeTolerance) break;
-      if (ranges.end(i) > position) { end = ranges.end(i); break; }
-    }
+    const end = bufferedEndFrom(video, position);
     if (!showing) {
       bufferedEnd = end;
       showing = true;
       showVideoMessage("Buffering…");
     }
     totalMs += elapsed;
-    if (end > bufferedEnd + rangeTolerance) {
+    if (end > bufferedEnd + BUFFER_RANGE_TOLERANCE) {
       bufferedEnd = end;
       idleMs = 0;
     } else {
@@ -2614,6 +2652,67 @@ function trackVideoBuffering(video, shouldWatch, onTimeout) {
   }, PROGRESS_SAMPLE_MS);
 
   return { reset, clearMessage, stop() { clearInterval(timer); reset(); } };
+}
+
+/**
+ * Where the data buffered from a position ends. A range buffered after a gap
+ * cannot advance playback from there.
+ * @param {HTMLMediaElement} media
+ * @param {number} position
+ * @returns {number}
+ */
+function bufferedEndFrom(media, position) {
+  const ranges = media.buffered;
+  for (let i = 0; i < ranges.length; i++) {
+    if (ranges.start(i) > position + BUFFER_RANGE_TOLERANCE) break;
+    if (ranges.end(i) > position) return ranges.end(i);
+  }
+  return position;
+}
+
+/**
+ * Watches the download under a video which still plays from its buffer. The
+ * browser asking for data (NETWORK_LOADING) with none arriving for
+ * DOWNLOAD_STALL_MS means a stuck connection, which the browser waits on until
+ * the buffer has run out. Some mobile networks leave long-lived connections in
+ * that state. Reported once per stall, while the buffer ahead is short enough
+ * for the browser to be fetching in any case.
+ * @param {HTMLVideoElement} video
+ * @param {() => boolean} shouldWatch
+ * @param {(bufferedEnd: number) => void} onStall
+ * @returns {{stop: () => void}}
+ */
+function trackDownloadStall(video, shouldWatch, onStall) {
+  let lastTick = Date.now();
+  let bufferedEnd = 0;
+  let stuckMs = 0;
+  let reported = false;
+
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const elapsed = Math.max(0, Math.min(now - lastTick, 2 * PROGRESS_SAMPLE_MS));
+    lastTick = now;
+    const position = video.currentTime;
+    const end = bufferedEndFrom(video, position);
+    if (!shouldWatch() || video.error || video.paused || video.ended || video.seeking ||
+        document.hidden || video.playbackRate === 0 || video.readyState < 3 ||
+        video.networkState !== MEDIA_NETWORK_LOADING ||
+        end >= video.duration - BUFFER_RANGE_TOLERANCE ||
+        Math.abs(end - bufferedEnd) > BUFFER_RANGE_TOLERANCE) {
+      bufferedEnd = end;
+      stuckMs = 0;
+      reported = false;
+      return;
+    }
+    stuckMs += elapsed;
+    if (!reported && stuckMs >= DOWNLOAD_STALL_MS &&
+        end - position < DOWNLOAD_STALL_MAX_AHEAD_SECONDS) {
+      reported = true;
+      onStall(end);
+    }
+  }, PROGRESS_SAMPLE_MS);
+
+  return { stop: () => clearInterval(timer) };
 }
 
 /**
@@ -3200,6 +3299,18 @@ function setupPlaylistPlayer(currentUrl) {
   let syncPlaylistBoost = () => {};
   const buffering = trackVideoBuffering(video, () => wasPlaying && !isRecovering && !suppressResumeSave,
     () => triggerRecovery({ immediate: true }));
+  let lastRefresh = -Infinity;
+  const downloadWatch = trackDownloadStall(video,
+    () => wasPlaying && !isRecovering && !suppressResumeSave, refreshStream);
+
+  function refreshStream(stalledEnd) {
+    if (isRecovering || maxRetry === 0 || Date.now() - lastRefresh < STREAM_REFRESH_COOLDOWN_MS) return;
+    lastRefresh = Date.now();
+    autoplayIntent = true;
+    isRecovering = true;
+    clearTimeout(retryTimeout);
+    recoverPlayback(stalledEnd);
+  }
   // Guards against endless skip-cycling when every file in the list is broken
   let consecutiveSkips = 0;
 
@@ -3475,10 +3586,11 @@ function setupPlaylistPlayer(currentUrl) {
 
   // One reconnection attempt, as in the resilient player: nothing is reloaded
   // until the server answers, and then the URL already loaded comes first.
-  function recoverPlayback() {
+  function recoverPlayback(refreshFrom = null, probesLeft = 1) {
     if (!isRecovering) return;
-    if (progress.healthy()) { playbackRunning(); return; }
-    const targetTime     = savedPosition;
+    const refresh = refreshFrom !== null;
+    if (!refresh && progress.healthy()) { playbackRunning(); return; }
+    let targetTime       = savedPosition;
     const shouldAutoplay = autoplayIntent;
     cancelRecoveryAttempt();
 
@@ -3497,8 +3609,23 @@ function setupPlaylistPlayer(currentUrl) {
       clearTimeout(attemptTimer);
     };
 
+    const leave = () => {
+      autoplayIntent = false;
+      succeed();
+    };
+
     const fail = (immediate = false) => {
       if (over) return;
+      if (refresh && !reloaded && !video.error && (video.paused || progress.healthy())) {
+        if (immediate && probesLeft > 0 && !video.paused) {
+          cleanup();
+          recoveryCleanup = null;
+          recoverPlayback(refreshFrom, probesLeft - 1);
+        } else {
+          leave();
+        }
+        return;
+      }
       cleanup();
       recoveryCleanup = null;
       isRecovering = false;
@@ -3516,10 +3643,20 @@ function setupPlaylistPlayer(currentUrl) {
 
     const armAttemptTimer = () => {
       clearTimeout(attemptTimer);
-      attemptTimer = setTimeout(() => fail(true), reconnectIntervalMs);
+      attemptTimer = setTimeout(() => fail(true),
+        refresh && !reloaded ? REFRESH_PROBE_MS : reconnectIntervalMs);
     };
 
     const reload = () => {
+      if (refresh) {
+        if (!video.error && (video.paused ||
+            bufferedEndFrom(video, video.currentTime) > refreshFrom + BUFFER_RANGE_TOLERANCE)) {
+          leave();
+          return;
+        }
+        targetTime = video.currentTime;
+        showVideoMessage("Reconnecting…");
+      }
       reloaded = true;
       if (freshUrlNext) {
         freshUrlNext = false;
@@ -3601,6 +3738,7 @@ function setupPlaylistPlayer(currentUrl) {
     buffering.stop();
     cancelRecoveryAttempt();
     progress.stop();
+    downloadWatch.stop();
     clearInterval(saveInterval);
     if (resumeEnabled && video.currentTime > 0 && !video.ended) {
       resumeOnLoad = true;

@@ -445,6 +445,14 @@ Se un video è fermo perché aspetta dati, il player mostra `Buffering…` e las
 ripartire. Senza un errore di rete, avvia il recupero dopo circa 30 s senza crescita del buffer utilizzabile,
 o dopo circa 45 s complessivi anche se il buffer cresce. Un errore di rete esplicito non aspetta queste soglie.
 
+Se invece il download si blocca mentre il video riproduce ancora il buffer (il browser chiede dati, per 6 s
+non arriva nulla e davanti restano meno di 20 s), il player non aspetta che il buffer finisca: chiede al
+server se c'è (`HEAD`, ripetuto una volta su una richiesta nuova se entro 5 s non risponde) e ricarica lo
+stesso URL dal punto attuale, su una connessione nuova. Serve per le reti mobili che lasciano aperta una
+connessione lunga senza farci passare più dati (TIM 5G dopo circa 30 minuti). I dati sono ancora nella
+cache del browser e l'interruzione dura una frazione di secondo. Se nel frattempo il download riparte, il
+video è in pausa o il server non risponde, il buffer continua a scorrere. Al massimo una volta al minuto.
+
 Quando il flusso si interrompe il player riprende da solo dal punto in cui era:
 
 - prima di ogni tentativo chiede al server se c'è (`HEAD`); finché non risponde non ricarica nulla, così

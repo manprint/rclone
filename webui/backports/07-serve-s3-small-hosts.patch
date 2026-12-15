@@ -22,13 +22,13 @@ before completing an upload (cmd/serve/s3/multipart.go close(ctx)).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  cmd/serve/s3/backend.go        | 151 ++++++++++++++++++++---
- cmd/serve/s3/backend_test.go   | 219 +++++++++++++++++++++++++++++++++
+ cmd/serve/s3/backend_test.go   | 218 +++++++++++++++++++++++++++++++++
  cmd/serve/s3/multipart.go      |  37 +++++-
  cmd/serve/s3/multipart_test.go | 165 ++++++++++++++++++++++++-
  cmd/serve/s3/s3.go             |   5 +
  cmd/serve/s3/serve_s3.md       |  29 ++++-
  cmd/serve/s3/server.go         |   9 ++
- 7 files changed, 590 insertions(+), 25 deletions(-)
+ 7 files changed, 589 insertions(+), 25 deletions(-)
 
 diff --git a/cmd/serve/s3/backend.go b/cmd/serve/s3/backend.go
 index 2c1e6baa9..f3525f927 100644
@@ -292,15 +292,12 @@ index 2c1e6baa9..f3525f927 100644
 +	}
 +}
 diff --git a/cmd/serve/s3/backend_test.go b/cmd/serve/s3/backend_test.go
-index 0aea5638e..e8f197365 100644
+index 7d81843ff..c6008198b 100644
 --- a/cmd/serve/s3/backend_test.go
 +++ b/cmd/serve/s3/backend_test.go
-@@ -5,9 +5,12 @@ import (
- 	"crypto/md5"
- 	"encoding/hex"
- 	"errors"
-+	"fmt"
- 	"io"
+@@ -12,7 +12,9 @@ import (
+ 	"net/http/httptest"
+ 	"net/url"
  	"os"
 +	"path"
  	"path/filepath"
@@ -308,7 +305,7 @@ index 0aea5638e..e8f197365 100644
  	"strings"
  	"testing"
  	"time"
-@@ -19,6 +22,8 @@ import (
+@@ -24,6 +26,8 @@ import (
  	"github.com/rclone/rclone/fs"
  	"github.com/rclone/rclone/fs/config/obscure"
  	"github.com/rclone/rclone/fs/hash"
@@ -317,7 +314,7 @@ index 0aea5638e..e8f197365 100644
  	"github.com/rclone/rclone/fstest"
  	"github.com/rclone/rclone/vfs"
  	"github.com/rclone/rclone/vfs/vfscommon"
-@@ -310,6 +315,119 @@ func TestMetadataStale(t *testing.T) {
+@@ -372,6 +376,119 @@ func TestMetadataStale(t *testing.T) {
  	assert.Equal(t, "", colour(ctxA), "metadata kept after the object was changed on the backend")
  }
  
@@ -437,7 +434,7 @@ index 0aea5638e..e8f197365 100644
  // TestCopyObjectMetadata checks a copy gets exactly the metadata given,
  // as worked out by gofakes3 from the metadata directive, and keeps the
  // source's modification time without adding it to the metadata.
-@@ -480,6 +598,107 @@ func TestFileDirConflicts(t *testing.T) {
+@@ -542,6 +659,107 @@ func TestFileDirConflicts(t *testing.T) {
  	}
  }
  

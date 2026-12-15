@@ -410,3 +410,16 @@ Su `main`, unito il `master` upstream (`ef60470c5`): il backport `12` (`x/net`) 
 `master` lo contiene. Le nuove verifiche della configurazione di upstream hanno richiesto `Written` per
 `root_folder_id` e `account_id` di `gofilefree` (senza, salvarli durante l'esecuzione dà "internal error")
 e `IsPath` per `webui_resume_dir`; `v1.76.1` non ha quei campi, quindi le due modifiche restano su `main`.
+
+## 26. Release `v1.76.1-webui.2`
+
+Asset da superdufs `e081e3c`: il player video e la playlist si accorgono di un download che non porta più
+dati mentre il video riproduce ancora il buffer (il browser chiede dati, per 6 s non arriva nulla e davanti
+restano meno di 20 s). Chiedono al server se c'è e ricaricano lo stesso URL dal punto attuale prima che il
+buffer finisca. Succede su TIM 5G dopo circa 30 minuti, con una connessione lunga che resta aperta senza
+far passare più dati. Misurato in Chrome dietro un proxy che fa lo stesso: prima `Buffering…` per circa
+35 s e poi la ricarica, ora nessuna interruzione visibile. Nessun intervento su una rete lenta ma attiva.
+
+Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui` e di
+`cmd/serve/webdav` passano sul ramo e il footprint rispetto a `v1.76.1` è a posto. La base upstream resta
+`v1.76.1`.

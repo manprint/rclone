@@ -385,3 +385,15 @@ Asset da superdufs `01350b7`: il player video e la playlist distinguono il buffe
 Danno al browser tempo per ripartire senza ricaricare il video, poi recuperano dopo circa 30 s senza
 progresso del buffer o 45 s complessivi. Restano invariati il recupero dagli errori di rete espliciti e
 il player audio. La base upstream resta `v1.76.0`.
+
+## 24. Release `v1.76.0-webui.8`
+
+Backport di aggiornamenti di sicurezza per `github.com/pkg/sftp` (`v1.13.13`) e
+`golang.org/x/net` (`v0.64.0`), inclusi gli aggiornamenti di `x/crypto`, `x/sync`, `x/sys`, `x/text` e
+`x/term` richiesti dal grafo dei moduli. La patch unica sostituisce i backport che toccavano entrambi
+`go.mod` e `go.sum`, come richiede il controllo del footprint. Risolve le vulnerabilità GO-2026-7077,
+GO-2026-7051 e GO-2026-6974 rilevate dallo scan. Il test del certificato host SFTP specifica un principal
+valido, così continua a testare il rifiuto dei certificati senza principal anche con la nuova `x/crypto`.
+
+Corretto anche il gate del job `release`: `always()` ignora i fallimenti di job non richiesti, mentre i
+risultati di build, Android e WebUI restano condizioni esplicite. La base upstream resta `v1.76.0`.

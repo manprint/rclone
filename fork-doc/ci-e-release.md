@@ -95,9 +95,10 @@ release. Le release successive sullo stesso ramo prendono da `main` i commit del
 `git cherry-pick -x` (non i merge di upstream né gli adattamenti al nuovo codice upstream), come
 [`v1.76.0-webui.4`](https://github.com/manprint/rclone/releases/tag/v1.76.0-webui.4).
 
-Il job `release` parte solo se sono verdi tutti i job di build e test, quello Android e `webui`. Come
-upstream, che pubblica i binari dai job di build, non aspetta `lint`: il lint usa l'ultima versione di
-golangci-lint, che può segnalare nel codice di una release upstream meno recente problemi corretti dopo
+Il job `release` parte solo se sono verdi tutti i job di build e test, quello Android e `webui`. La
+condizione usa `always()` e controlla esplicitamente questi risultati richiesti: un job non richiesto, come
+`lint`, non lo blocca. Come upstream, che pubblica i binari dai job di build, non aspetta `lint`: il lint
+usa l'ultima versione di golangci-lint, che può segnalare nel codice di una release upstream meno recente problemi corretti dopo
 su `master` (in v1.75.2, per esempio, due `errcheck` in `cmd/serve/rc.go`). Un `lint` rosso su un tag va
 comunque guardato: se segnala codice del fork si corregge su `main` e si fa una nuova release. Se segnala
 codice upstream già corretto su `master`, la correzione si porta sul ramo della release come

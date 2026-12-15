@@ -275,7 +275,7 @@ func (b *s3Backend) CreateMultipartUpload(ctx context.Context, bucketName, objec
 		return "", err
 	}
 	if _, err := _vfs.Stat(bucketName); err != nil {
-		return "", gofakes3.BucketNotFound(bucketName)
+		return "", notFound(err, gofakes3.BucketNotFound(bucketName))
 	}
 
 	if b.s.opt.DisableMultipartStreaming && _vfs.Opt.CacheMode < vfscommon.CacheModeMinimal {
@@ -909,33 +909,6 @@ func (up *multipartUpload) pump() error {
 	}
 }
 
-// waitPumped waits until no request is writing to the sink, so the parts
-// already accepted have all been streamed before the upload is completed.
-//
-// Parts which were buffered are streamed in the background after the
-// client has had replies for them, so they can still be being streamed
-// when it completes the upload. As in waitForTurn, ErrSlowDown is
-// returned if the sink isn't released within multipartWaitTimeout.
-func (up *multipartUpload) waitPumped(ctx context.Context) error {
-	timer := time.NewTimer(multipartWaitTimeout)
-	defer timer.Stop()
-	up.mu.Lock()
-	for up.pumping && !up.closed {
-		changed := up.changed
-		up.mu.Unlock()
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return gofakes3.ErrSlowDown
-		}
-		up.mu.Lock()
-	}
-	up.mu.Unlock()
-	return nil
-}
-
 // pipePart writes the whole of rw into w (the sink).
 func pipePart(w io.Writer, rw *pool.RW) error {
 	if _, err := rw.Seek(0, io.SeekStart); err != nil {
@@ -959,10 +932,6 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucketName, obj
 	}
 	defer up.endActivity()
 
-	if err := up.waitPumped(ctx); err != nil {
-		return "", "", err
-	}
-
 	// A completion which fails before the commit leaves the upload as
 	// it was, so the client can upload any missing parts and retry it,
 	// as on S3. gofakes3 keeps its record of the upload too.
@@ -972,11 +941,13 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucketName, obj
 
 	// close commits the upload, failing with ErrInvalidPart and the
 	// upload left open if the streamed parts don't form the complete
-	// object. Any other failure is of the commit, so the upload can't be
-	// retried and forgetUpload tears it down. (After a failed commit the
-	// abort it does is a no-op.)
-	if err := up.close(); err != nil {
-		if !errors.Is(err, gofakes3.ErrInvalidPart) {
+	// object, with ErrSlowDown if acknowledged parts are still being
+	// written, or with the context's error if the request is cancelled
+	// while waiting for them. Any other failure is of the commit, so the
+	// upload can't be retried and forgetUpload tears it down. (After a
+	// failed commit the abort it does is a no-op.)
+	if err := up.close(ctx); err != nil {
+		if !errors.Is(err, gofakes3.ErrInvalidPart) && !errors.Is(err, gofakes3.ErrSlowDown) && err != ctx.Err() {
 			b.forgetUpload(uploadID, up)
 		}
 		return "", "", err
@@ -1198,11 +1169,30 @@ func (up *multipartUpload) validate(input *gofakes3.CompleteMultipartUploadReque
 // the upload is left open. The check and the commit share one critical
 // section so no late part can slip into the stream between them.
 //
+// Parts which were acknowledged but are still being written to the sink
+// are waited for. If that takes longer than multipartWaitTimeout,
+// gofakes3.ErrSlowDown is returned and the upload is left open. If ctx is
+// done first, ctx.Err() is returned and the upload is left open.
+//
 // Returns ErrNoSuchUpload if the upload was aborted by a concurrent
 // AbortMultipartUpload, in which case nothing has been committed - the
 // upload must not be reported as complete.
-func (up *multipartUpload) close() error {
+func (up *multipartUpload) close(ctx context.Context) error {
+	timer := time.NewTimer(multipartWaitTimeout)
+	defer timer.Stop()
 	up.mu.Lock()
+	for up.pumping && !up.closed {
+		changed := up.changed
+		up.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return gofakes3.ErrSlowDown
+		}
+		up.mu.Lock()
+	}
 	if up.closed {
 		aborted := up.aborted
 		up.mu.Unlock()

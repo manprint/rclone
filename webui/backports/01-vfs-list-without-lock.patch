@@ -1,4 +1,4 @@
-From 8f2d3097562ed022431679c2e709609fd66392dd Mon Sep 17 00:00:00 2001
+From 65c674542061185087b73acd265befe98025046f Mon Sep 17 00:00:00 2001
 From: Fabio <fabio@git.it>
 Date: Fri, 23 Oct 2026 14:18:33 +0200
 Subject: [PATCH] vfs: fix a slow directory listing blocking the listing of its
@@ -29,11 +29,11 @@ See #9643 and #9644.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  vfs/dir.go      | 146 ++++++++++++++++++----
- vfs/dir_test.go | 320 ++++++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 442 insertions(+), 24 deletions(-)
+ vfs/dir_test.go | 319 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 441 insertions(+), 24 deletions(-)
 
 diff --git a/vfs/dir.go b/vfs/dir.go
-index 111c0995b..0dee67519 100644
+index d322c6a33..05734dfd9 100644
 --- a/vfs/dir.go
 +++ b/vfs/dir.go
 @@ -1,6 +1,7 @@
@@ -65,7 +65,7 @@ index 111c0995b..0dee67519 100644
 +	generation uint64            // incremented whenever cached contents change
 +	listing    *dirListing       // listing of the remote in progress - may be nil
  
- 	modTimeMu sync.Mutex // protects the following
+ 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
  	modTime   time.Time
 @@ -45,6 +48,14 @@ type Dir struct {
  	_virtuals atomic.Int32 // number of virtual directory entries in this directory and children
@@ -123,7 +123,7 @@ index 111c0995b..0dee67519 100644
  
  	// Make sure the path is correct for each node
  	if d.path != dirPath {
-@@ -523,22 +547,102 @@ func (d *Dir) DelVirtual(leaf string) {
+@@ -524,22 +548,102 @@ func (d *Dir) DelVirtual(leaf string) {
  	d.delObject(leaf)
  }
  
@@ -234,7 +234,7 @@ index 111c0995b..0dee67519 100644
  	}
  
  	if d.vfs.Opt.BlockNormDupes { // do this only if requested, as it will have a performance hit
-@@ -570,15 +674,7 @@ func (d *Dir) _readDir() error {
+@@ -571,15 +675,7 @@ func (d *Dir) _readDir() error {
  		entries = filteredEntries
  	}
  
@@ -251,7 +251,7 @@ index 111c0995b..0dee67519 100644
  }
  
  // update d.items for each dir in the DirTree below this one and
-@@ -725,6 +821,7 @@ func (mv manageVirtuals) end(d *Dir) {
+@@ -726,6 +822,7 @@ func (mv manageVirtuals) end(d *Dir) {
  // update d.items and if dirTree is not nil update each dir in the DirTree below this one and
  // set the last read time - must be called with the lock held
  func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time) error {
@@ -259,7 +259,7 @@ index 111c0995b..0dee67519 100644
  	var err error
  	mv := d._newManageVirtuals()
  	for _, entry := range entries {
-@@ -811,6 +908,7 @@ func (d *Dir) readDirTree() error {
+@@ -815,6 +912,7 @@ func (d *Dir) readDirTree() error {
  func (d *Dir) readDir() error {
  	d.mu.Lock()
  	defer d.mu.Unlock()
@@ -268,22 +268,13 @@ index 111c0995b..0dee67519 100644
  	return d._readDir()
  }
 diff --git a/vfs/dir_test.go b/vfs/dir_test.go
-index 12fcc5dc0..7b5b66975 100644
+index 9c6a76643..0d5b5f21e 100644
 --- a/vfs/dir_test.go
 +++ b/vfs/dir_test.go
-@@ -10,6 +10,7 @@ import (
- 	"runtime"
- 	"slices"
- 	"sort"
-+	"sync"
- 	"testing"
- 	"time"
- 	"unsafe"
-@@ -902,3 +903,322 @@ func TestDirRenameParentEntries(t *testing.T) {
- 
+@@ -900,6 +900,325 @@ func TestDirRenameParentEntries(t *testing.T) {
  	assert.Equal(t, before, slices.Sorted(maps.Keys(root.items)))
  }
-+
+ 
 +// listHookFs is an Fs which calls hook with the directory after each
 +// listing, before returning it
 +type listHookFs struct {
@@ -602,6 +593,10 @@ index 12fcc5dc0..7b5b66975 100644
 +	close(stop)
 +	<-forgot
 +}
++
+ // TestDirModTimeRace checks that re-reading a parent's entries doesn't
+ // race with reading the modification time of a child directory.
+ func TestDirModTimeRace(t *testing.T) {
 -- 
 2.43.0
 

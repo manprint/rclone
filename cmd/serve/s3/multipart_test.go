@@ -565,13 +565,13 @@ func TestMultipartCloseAfterAbort(t *testing.T) {
 	up := newMultipartUpload("bucket", "key", "bucket/key", "bucket/key", nil, 0)
 	up.fh = &stubSink{}
 	require.NoError(t, up.abort())
-	require.ErrorIs(t, up.close(), gofakes3.ErrNoSuchUpload)
+	require.ErrorIs(t, up.close(context.Background()), gofakes3.ErrNoSuchUpload)
 
 	// close stays idempotent after a successful close.
 	up = newMultipartUpload("bucket", "key", "bucket/key", "bucket/key", nil, 0)
 	up.fh = &stubSink{}
-	require.NoError(t, up.close())
-	require.NoError(t, up.close())
+	require.NoError(t, up.close(context.Background()))
+	require.NoError(t, up.close(context.Background()))
 }
 
 // TestMultipartCloseIncomplete checks that close refuses to commit while a
@@ -593,7 +593,7 @@ func TestMultipartCloseIncomplete(t *testing.T) {
 	require.Equal(t, turnBuffer, turn)
 	require.NoError(t, up.bufferPart(context.Background(), 2, int64(len(contents)), md5Sum[:], rw))
 
-	require.ErrorIs(t, up.close(), gofakes3.ErrInvalidPart)
+	require.ErrorIs(t, up.close(context.Background()), gofakes3.ErrInvalidPart)
 	assert.False(t, sink.closed)
 
 	// The upload is still open so abort tears it down.
@@ -1644,6 +1644,162 @@ func (s *flakySink) Write(p []byte) (int, error) {
 	return n, errBoom
 }
 
+// gatedSink is a sink which blocks writes past its first gateAt bytes until
+// release is closed, signalling blocked when the first such write starts.
+type gatedSink struct {
+	bufferSink
+	gateAt  int
+	once    sync.Once
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func newGatedSink(gateAt int) *gatedSink {
+	return &gatedSink{gateAt: gateAt, blocked: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (s *gatedSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	written := s.buf.Len()
+	s.mu.Unlock()
+	if written+len(p) > s.gateAt {
+		s.once.Do(func() { close(s.blocked) })
+		<-s.release
+	}
+	return s.bufferSink.Write(p)
+}
+
+// startPumpBehindRetry recreates a client retrying part 1 because its
+// request was slow to answer: part 2 arrives first and is buffered, then
+// the request for part 1 streams it and blocks pumping part 2 into sink,
+// and the retry of part 1 is acknowledged. It returns the result of the
+// original part 1 request.
+func startPumpBehindRetry(t *testing.T, b *s3Backend, bucket, object string, uploadID gofakes3.UploadID, sink *gatedSink, part1, part2 []byte) <-chan error {
+	ctx := context.Background()
+	_, err := b.UploadPart(ctx, bucket, object, uploadID, 2, int64(len(part2)), bytes.NewReader(part2))
+	require.NoError(t, err)
+	part1Done := make(chan error, 1)
+	go func() {
+		_, err := b.UploadPart(ctx, bucket, object, uploadID, 1, int64(len(part1)), bytes.NewReader(part1))
+		part1Done <- err
+	}()
+	<-sink.blocked
+	_, err = b.UploadPart(ctx, bucket, object, uploadID, 1, int64(len(part1)), bytes.NewReader(part1))
+	require.NoError(t, err)
+	return part1Done
+}
+
+// TestMultipartCloseWaitsForPump checks that completing an upload whose
+// parts have all been acknowledged waits for parts still being written to
+// the sink, rather than rejecting the completion.
+func TestMultipartCloseWaitsForPump(t *testing.T) {
+	b, _, bucket := newPutTestBackend(t, "", nil)
+	const object = "close-while-pumping.bin"
+	uploadID, _ := newBufferSinkUpload(t, b, bucket, object)
+	up, err := b.loadUpload(context.Background(), uploadID)
+	require.NoError(t, err)
+	part1 := []byte(random.String(1024))
+	part2 := []byte(random.String(1024))
+	sink := newGatedSink(len(part1))
+	up.fh = sink
+	part1Done := startPumpBehindRetry(t, b, bucket, object, uploadID, sink, part1, part2)
+
+	closed := make(chan error, 1)
+	go func() { closed <- up.close(context.Background()) }()
+	select {
+	case err := <-closed:
+		t.Fatalf("close returned %v while part 2 was still being written", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(sink.release)
+	require.NoError(t, <-closed)
+	require.NoError(t, <-part1Done)
+	assert.Equal(t, append(part1, part2...), sink.Bytes())
+}
+
+// TestMultipartCompleteWaitingForPumpGivesUp checks that a completion which
+// waits too long for acknowledged parts to be written tells the client to
+// slow down and keeps the upload, so the client can retry it.
+func TestMultipartCompleteWaitingForPumpGivesUp(t *testing.T) {
+	b, _, bucket := newPutTestBackend(t, "", nil)
+	oldTimeout := multipartWaitTimeout
+	multipartWaitTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { multipartWaitTimeout = oldTimeout })
+	ctx := context.Background()
+	const object = "complete-gives-up.bin"
+	uploadID, _ := newBufferSinkUpload(t, b, bucket, object)
+	up, err := b.loadUpload(ctx, uploadID)
+	require.NoError(t, err)
+	part1 := []byte(random.String(1024))
+	part2 := []byte(random.String(1024))
+	sink := newGatedSink(len(part1))
+	up.fh = sink
+	part1Done := startPumpBehindRetry(t, b, bucket, object, uploadID, sink, part1, part2)
+	md5s := [][16]byte{md5.Sum(part1), md5.Sum(part2)}
+
+	_, _, err = b.CompleteMultipartUpload(ctx, bucket, object, uploadID, &gofakes3.CompleteMultipartUploadRequest{
+		Parts: []gofakes3.CompletedPart{
+			{PartNumber: 1, ETag: hex.EncodeToString(md5s[0][:])},
+			{PartNumber: 2, ETag: hex.EncodeToString(md5s[1][:])},
+		},
+	})
+	assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrSlowDown), "want SlowDown, got %v", err)
+
+	close(sink.release)
+	require.NoError(t, <-part1Done)
+	_, err = b.loadUpload(ctx, uploadID)
+	require.NoError(t, err, "the upload was torn down instead of being kept for a retry")
+	require.NoError(t, up.close(context.Background()))
+	assert.Equal(t, append(part1, part2...), sink.Bytes())
+}
+
+// TestMultipartCompleteWaitingForPumpCancelled checks that a completion
+// whose request is cancelled while acknowledged parts are being written
+// returns at once, rather than after multipartWaitTimeout, and keeps the
+// upload so the client can retry it.
+func TestMultipartCompleteWaitingForPumpCancelled(t *testing.T) {
+	b, _, bucket := newPutTestBackend(t, "", nil)
+	ctx := context.Background()
+	const object = "complete-cancelled.bin"
+	uploadID, _ := newBufferSinkUpload(t, b, bucket, object)
+	up, err := b.loadUpload(ctx, uploadID)
+	require.NoError(t, err)
+	part1 := []byte(random.String(1024))
+	part2 := []byte(random.String(1024))
+	sink := newGatedSink(len(part1))
+	up.fh = sink
+	part1Done := startPumpBehindRetry(t, b, bucket, object, uploadID, sink, part1, part2)
+	md5s := [][16]byte{md5.Sum(part1), md5.Sum(part2)}
+
+	completeCtx, cancel := context.WithCancel(ctx)
+	completed := make(chan error, 1)
+	go func() {
+		_, _, err := b.CompleteMultipartUpload(completeCtx, bucket, object, uploadID, &gofakes3.CompleteMultipartUploadRequest{
+			Parts: []gofakes3.CompletedPart{
+				{PartNumber: 1, ETag: hex.EncodeToString(md5s[0][:])},
+				{PartNumber: 2, ETag: hex.EncodeToString(md5s[1][:])},
+			},
+		})
+		completed <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-completed:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled completion kept waiting for the pump")
+	}
+
+	close(sink.release)
+	require.NoError(t, <-part1Done)
+	_, err = b.loadUpload(ctx, uploadID)
+	require.NoError(t, err, "the upload was torn down instead of being kept for a retry")
+	require.NoError(t, up.close(ctx))
+	assert.Equal(t, append(part1, part2...), sink.Bytes())
+}
+
 // TestMultipartPumpFailure checks that an upload is failed when a part
 // which was buffered, and so already acknowledged to the client, can't be
 // written to the sink, rather than a resend of it being appended to what
@@ -1673,10 +1829,10 @@ func TestMultipartPumpFailure(t *testing.T) {
 	require.ErrorIs(t, err, gofakes3.ErrNoSuchUpload)
 }
 
-// gatedSink passes writes to the WriteCloser, holding any which would
+// heldSink passes writes to the WriteCloser, holding any which would
 // take it past open bytes until gate is closed, and closes blocked when
 // it first holds one. A held write then fails with err if it is set.
-type gatedSink struct {
+type heldSink struct {
 	io.WriteCloser
 	open    int
 	written int
@@ -1686,7 +1842,7 @@ type gatedSink struct {
 	once    sync.Once
 }
 
-func (s *gatedSink) Write(p []byte) (int, error) {
+func (s *heldSink) Write(p []byte) (int, error) {
 	if s.written+len(p) > s.open {
 		s.once.Do(func() { close(s.blocked) })
 		<-s.gate
@@ -1698,7 +1854,7 @@ func (s *gatedSink) Write(p []byte) (int, error) {
 	return s.WriteCloser.Write(p)
 }
 
-func (s *gatedSink) CloseWithError(err error) error {
+func (s *heldSink) CloseWithError(err error) error {
 	return s.WriteCloser.(interface{ CloseWithError(error) error }).CloseWithError(err)
 }
 
@@ -1711,72 +1867,16 @@ func waitIdle(t *testing.T, up *multipartUpload) {
 	}, 10*time.Second, time.Millisecond)
 }
 
-// TestMultipartCompleteWaitsForPump checks that a completion which arrives
-// while buffered parts are still being streamed waits for them, as happens
-// when the client gave up on the request streaming them and its resend of
-// that request's part was accepted as already streamed.
-func TestMultipartCompleteWaitsForPump(t *testing.T) {
-	b, f, bucket := newPutTestBackend(t, "", nil)
-	ctx := context.Background()
-	const object = "complete-pumping.bin"
-
-	uploadID, err := b.CreateMultipartUpload(ctx, bucket, object, nil)
-	require.NoError(t, err)
-	up, err := b.loadUpload(ctx, uploadID)
-	require.NoError(t, err)
-	part1 := []byte(random.String(1024))
-	part2 := []byte(random.String(1024))
-	fh, err := up.vfs.Create(up.streamFp)
-	require.NoError(t, err)
-	sink := &gatedSink{WriteCloser: fh, open: len(part1), gate: make(chan struct{}), blocked: make(chan struct{})}
-	up.fh = sink
-	openGate := sync.OnceFunc(func() { close(sink.gate) })
-	t.Cleanup(openGate)
-
-	// Part 2 is buffered, so it is streamed after part 1, and part 1 is
-	// sent again as a client which gave up waiting for it would.
-	etag2, err := b.UploadPart(ctx, bucket, object, uploadID, 2, int64(len(part2)), bytes.NewReader(part2))
-	require.NoError(t, err)
-	part1Done := make(chan error, 1)
-	go func() {
-		_, err := b.UploadPart(ctx, bucket, object, uploadID, 1, int64(len(part1)), bytes.NewReader(part1))
-		part1Done <- err
-	}()
-	<-sink.blocked
-
-	etag1, err := b.UploadPart(ctx, bucket, object, uploadID, 1, int64(len(part1)), bytes.NewReader(part1))
-	require.NoError(t, err)
-	completeDone := make(chan error, 1)
-	go func() {
-		input := &gofakes3.CompleteMultipartUploadRequest{Parts: []gofakes3.CompletedPart{
-			{PartNumber: 1, ETag: etag1},
-			{PartNumber: 2, ETag: etag2},
-		}}
-		_, _, err := b.CompleteMultipartUpload(ctx, bucket, object, uploadID, input)
-		completeDone <- err
-	}()
-	select {
-	case err := <-completeDone:
-		t.Fatalf("completion didn't wait for the buffered part to be streamed (err=%v)", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	openGate()
-	require.NoError(t, <-part1Done)
-	require.NoError(t, <-completeDone)
-	assert.Equal(t, append(part1, part2...), readObject(t, f, bucket, object))
-}
-
-// newGatedSinkUpload starts a multipart upload on b whose sink holds
+// newHeldSinkUpload starts a multipart upload on b whose sink holds
 // writes past the first open bytes until the returned gate is opened.
-func newGatedSinkUpload(t *testing.T, b *s3Backend, bucket, object string, open int) (gofakes3.UploadID, *gatedSink, func()) {
+func newHeldSinkUpload(t *testing.T, b *s3Backend, bucket, object string, open int) (gofakes3.UploadID, *heldSink, func()) {
 	uploadID, err := b.CreateMultipartUpload(context.Background(), bucket, object, nil)
 	require.NoError(t, err)
 	up, err := b.loadUpload(context.Background(), uploadID)
 	require.NoError(t, err)
 	fh, err := up.vfs.Create(up.streamFp)
 	require.NoError(t, err)
-	sink := &gatedSink{WriteCloser: fh, open: open, gate: make(chan struct{}), blocked: make(chan struct{})}
+	sink := &heldSink{WriteCloser: fh, open: open, gate: make(chan struct{}), blocked: make(chan struct{})}
 	up.fh = sink
 	openGate := sync.OnceFunc(func() { close(sink.gate) })
 	t.Cleanup(openGate)
@@ -1793,7 +1893,7 @@ func TestMultipartPartNotHeldByPump(t *testing.T) {
 	const object = "not-held.bin"
 	part1 := []byte(random.String(1024))
 	part2 := []byte(random.String(1024))
-	uploadID, sink, openGate := newGatedSinkUpload(t, b, bucket, object, len(part1))
+	uploadID, sink, openGate := newHeldSinkUpload(t, b, bucket, object, len(part1))
 
 	etag2, err := b.UploadPart(ctx, bucket, object, uploadID, 2, int64(len(part2)), bytes.NewReader(part2))
 	require.NoError(t, err)
@@ -1831,7 +1931,7 @@ func TestMultipartPumpFailureNotCommitted(t *testing.T) {
 	const object = "pump-failure-complete.bin"
 	part1 := []byte(random.String(1024))
 	part2 := []byte(random.String(1024))
-	uploadID, sink, openGate := newGatedSinkUpload(t, b, bucket, object, len(part1))
+	uploadID, sink, openGate := newHeldSinkUpload(t, b, bucket, object, len(part1))
 	up, err := b.loadUpload(ctx, uploadID)
 	require.NoError(t, err)
 
@@ -1860,44 +1960,6 @@ func TestMultipartPumpFailureNotCommitted(t *testing.T) {
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }
 
-// TestMultipartCompleteWaitForPumpEnds checks that a completion waiting
-// for buffered parts to be streamed gives up with ErrSlowDown after
-// multipartWaitTimeout, or when its request is cancelled, leaving the
-// upload to be completed later.
-func TestMultipartCompleteWaitForPumpEnds(t *testing.T) {
-	oldTimeout := multipartWaitTimeout
-	multipartWaitTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { multipartWaitTimeout = oldTimeout })
-	b, f, bucket := newPutTestBackend(t, "", nil)
-	ctx := context.Background()
-	const object = "complete-wait-ends.bin"
-	part1 := []byte(random.String(1024))
-	part2 := []byte(random.String(1024))
-	uploadID, sink, openGate := newGatedSinkUpload(t, b, bucket, object, len(part1))
-
-	etag2, err := b.UploadPart(ctx, bucket, object, uploadID, 2, int64(len(part2)), bytes.NewReader(part2))
-	require.NoError(t, err)
-	etag1, err := b.UploadPart(ctx, bucket, object, uploadID, 1, int64(len(part1)), bytes.NewReader(part1))
-	require.NoError(t, err)
-	<-sink.blocked
-	input := &gofakes3.CompleteMultipartUploadRequest{Parts: []gofakes3.CompletedPart{
-		{PartNumber: 1, ETag: etag1},
-		{PartNumber: 2, ETag: etag2},
-	}}
-
-	_, _, err = b.CompleteMultipartUpload(ctx, bucket, object, uploadID, input)
-	assert.ErrorIs(t, err, gofakes3.ErrSlowDown)
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	_, _, err = b.CompleteMultipartUpload(cancelled, bucket, object, uploadID, input)
-	assert.ErrorIs(t, err, context.Canceled)
-
-	openGate()
-	_, _, err = b.CompleteMultipartUpload(ctx, bucket, object, uploadID, input)
-	require.NoError(t, err)
-	assert.Equal(t, append(part1, part2...), readObject(t, f, bucket, object))
-}
-
 // TestMultipartForgetWhilePumping checks that uploads can be torn down,
 // as on shutdown, while buffered parts are being streamed in the
 // background, leaving nothing behind.
@@ -1907,7 +1969,7 @@ func TestMultipartForgetWhilePumping(t *testing.T) {
 	const object = "forget-pumping.bin"
 	part1 := []byte(random.String(1024))
 	part2 := []byte(random.String(1024))
-	uploadID, sink, openGate := newGatedSinkUpload(t, b, bucket, object, len(part1))
+	uploadID, sink, openGate := newHeldSinkUpload(t, b, bucket, object, len(part1))
 	up, err := b.loadUpload(ctx, uploadID)
 	require.NoError(t, err)
 

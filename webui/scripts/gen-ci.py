@@ -239,9 +239,9 @@ def gen_build(makefile, docker):
 
   release:
     # The release make upload_github does upstream, for the fork tags
-    if: github.repository == '{FORK}' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-webui.')
-    # Not lint, which upstream doesn't wait for either: it runs the latest
-    # golangci-lint, which can flag the code of an older upstream release
+    # always() avoids GitHub's implicit success() gate from unrelated lint jobs.
+    # The explicit needs results still prevent release if a required build fails.
+    if: always() && github.repository == '{FORK}' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-webui.') && needs.build.result == 'success' && needs.android.result == 'success' && needs.webui.result == 'success'
     needs: [build, android, webui]
     timeout-minutes: 60
     name: "release"

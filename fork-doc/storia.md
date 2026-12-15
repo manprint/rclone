@@ -397,3 +397,16 @@ valido, così continua a testare il rifiuto dei certificati senza principal anch
 
 Corretto anche il gate del job `release`: `always()` ignora i fallimenti di job non richiesti, mentre i
 risultati di build, Android e WebUI restano condizioni esplicite. La base upstream resta `v1.76.0`.
+
+## 25. Release `v1.76.1-webui.1`
+
+Base upstream `v1.76.1` (point release su `v1.76-stable`), unita al ramo `v1.76-webui`. Porta le correzioni
+di sicurezza upstream (GHSA su `rc`, `local --links`, `cache`, `config`, `lib/http`, `serve s3`,
+`serve webdav`, `serve restic`, `gitannex`) e Go 1.27.5 nella CI. I backport `05` e `06` sono in
+`v1.76.1` e sono stati tolti; `01` e `07` sono stati rifatti sul codice di `v1.76.1`, `12` aggiorna ora solo
+`golang.org/x/{crypto,net,sync,sys,term,text}` alle versioni di `master`.
+
+Su `main`, unito il `master` upstream (`ef60470c5`): il backport `12` (`x/net`) è stato tolto perché
+`master` lo contiene. Le nuove verifiche della configurazione di upstream hanno richiesto `Written` per
+`root_folder_id` e `account_id` di `gofilefree` (senza, salvarli durante l'esecuzione dà "internal error")
+e `IsPath` per `webui_resume_dir`; `v1.76.1` non ha quei campi, quindi le due modifiche restano su `main`.

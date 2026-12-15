@@ -53,6 +53,7 @@ var OptionsInfo = fs.Options{{
 	Name:    "webui_resume_dir",
 	Default: "",
 	Help:    "Directory where playback positions are stored",
+	IsPath:  true,
 }, {
 	Name:    "webui_resume_retention",
 	Default: fs.Duration(720 * time.Hour),

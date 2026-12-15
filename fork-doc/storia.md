@@ -378,3 +378,10 @@ richieste ma arriva più tardi alla posizione finale (1310 ms contro 1090 con ci
 
 Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui` e di
 `cmd/serve/webdav` passano sul ramo, anche a interfaccia spenta.
+
+## 23. Release `v1.76.0-webui.7`
+
+Asset da superdufs `01350b7`: il player video e la playlist distinguono il buffering da un errore di rete.
+Danno al browser tempo per ripartire senza ricaricare il video, poi recuperano dopo circa 30 s senza
+progresso del buffer o 45 s complessivi. Restano invariati il recupero dagli errori di rete espliciti e
+il player audio. La base upstream resta `v1.76.0`.

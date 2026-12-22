@@ -109,12 +109,16 @@ The token is computed from the user agent, so this backend always uses
 the one set with `--gofilefree-user-agent`, which defaults to that of a
 common web browser, instead of the one set with `--user-agent`.
 
-If Gofile refuses a token (`error-notPremium` or `error-wrongToken`)
-rclone stops listing for the rest of the run rather than risk getting
-the IP address banned, and the other rclone processes using the same
-[cache directory](#shared-state) don't list for 10 minutes. This
+If Gofile refuses a website token (`error-notPremium` or
+`error-wrongToken`) rclone stops listing for 10 minutes rather than
+risk getting the IP address banned, and so do the other rclone
+processes using the same [cache directory](#shared-state). This
 happens if Gofile changes how the token is computed, and also,
 apparently, when using an IP address belonging to a data centre.
+
+Gofile answers `error-wrongToken` when the `access_token` isn't valid
+too, for example because it was reset. Rclone checks which of the two
+was refused, and a wrong `access_token` only stops the remote using it.
 
 ### Rate limits
 
@@ -189,7 +193,7 @@ there too, so they aren't read from Gofile again when rclone can't
 save them in the config file. The access token itself isn't stored.
 
 If the directory can't be written to, each rclone process keeps to the
-limits on its own.
+limits on its own, and tries the directory again after 5 minutes.
 
 ### Modification times and hashes
 
@@ -279,14 +283,19 @@ nothing else can be stored.
 Gofile moves files which weren't downloaded for too long to cold
 storage and only gives them back to Premium accounts. It also pauses
 the downloads without Premium from a server which is overloaded.
-Rclone reports an error when downloading such files.
+Rclone reports an error when downloading such files, and when Gofile
+sends a page of its web site instead of the file.
+
+Listing a folder which is private, protected by a password or expired
+is an error, as Gofile doesn't say what is in it. So is listing a
+folder of more than one page which keeps changing while it is read.
 
 The Premium API features aren't available, so:
 
 - Server-side copy isn't supported.
-- Server-side move only works for renames within the same directory.
-  Other moves are done by downloading and uploading again.
-- Server-side directory moves aren't supported.
+- Server-side move of files and directories only works for renames
+  within the same directory. Other moves are done by downloading and
+  uploading again.
 - `rclone link` isn't supported.
 - Recursive listing (`--fast-list`) isn't supported.
 

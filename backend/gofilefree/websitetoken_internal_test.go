@@ -149,7 +149,7 @@ func TestElapsed(t *testing.T) {
 func TestWebsiteTokenSignerReject(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeServer(t)
-	s, _ := newTestSigner(srv.URL)
+	s, now := newTestSigner(srv.URL)
 
 	_, err := s.token(ctx, srv.Client(), "test-agent", "account-token")
 	require.NoError(t, err)
@@ -162,6 +162,13 @@ func TestWebsiteTokenSignerReject(t *testing.T) {
 	_, err = s.token(ctx, srv.Client(), "test-agent", "account-token")
 	assert.Equal(t, rejected, err)
 	assert.Equal(t, int32(1), srv.fetches.Load())
+
+	// It tries again later with a new script
+	*now = now.Add(wtRefusedPause)
+	token, err := s.token(ctx, srv.Client(), "test-agent", "account-token")
+	require.NoError(t, err)
+	assert.Equal(t, tokenGood, token)
+	assert.Equal(t, int32(2), srv.fetches.Load())
 }
 
 func TestWebsiteTokenSignerBadScript(t *testing.T) {
@@ -263,6 +270,7 @@ func TestWebsiteTokenSignerShared(t *testing.T) {
 	require.NoError(t, token(newProcess()))
 	assert.Equal(t, int32(4), srv.fetches.Load())
 
-	// but not the process whose token was refused
-	assert.Equal(t, rejected, token(s1))
+	// including the process whose token was refused
+	require.NoError(t, token(s1))
+	assert.Equal(t, int32(4), srv.fetches.Load())
 }

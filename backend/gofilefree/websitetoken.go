@@ -45,7 +45,7 @@ const (
 	// wtMaxScriptSize limits the size of the downloaded script.
 	wtMaxScriptSize = 4 << 20
 	// wtRefusedPause is how long no tokens are issued for after Gofile
-	// refused one issued by another rclone process.
+	// refused one.
 	wtRefusedPause = 10 * time.Minute
 )
 
@@ -64,15 +64,16 @@ type websiteTokenSigner struct {
 	scriptURL string
 	now       func() time.Time
 
-	mu        sync.Mutex
-	vm        *goja.Runtime
-	navigator *goja.Object
-	generate  goja.Callable
-	fetched   time.Time    // when the script in use was fetched
-	lastFetch time.Time    // when a fetch was last attempted
-	fetchErr  error        // error from the last fetch attempt
-	rejected  error        // set once Gofile rejected a token
-	shared    *sharedState // where the script and refusals are shared with other processes
+	mu         sync.Mutex
+	vm         *goja.Runtime
+	navigator  *goja.Object
+	generate   goja.Callable
+	fetched    time.Time    // when the script in use was fetched
+	lastFetch  time.Time    // when a fetch was last attempted
+	fetchErr   error        // error from the last fetch attempt
+	rejected   error        // set for wtRefusedPause after Gofile rejected a token
+	rejectedAt time.Time    // when rejected was set
+	shared     *sharedState // where the script and refusals are shared with other processes
 }
 
 // newWebsiteTokenSigner makes a signer which loads its script from scriptURL.
@@ -97,14 +98,19 @@ func (s *websiteTokenSigner) share(shared *sharedState) {
 // token returns the website token for accountToken when requests are sent
 // with userAgent and the X-BL header set to wtLanguage.
 //
-// client is used to fetch the script when needed.
+// client is used to fetch the script when needed. A failure to fetch it
+// which may be temporary is returned as a retriable error.
 func (s *websiteTokenSigner) token(ctx context.Context, client *http.Client, userAgent, accountToken string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.rejected != nil {
-		return "", s.rejected
-	}
 	now := s.now()
+	if s.rejected != nil {
+		if elapsed(now, s.rejectedAt) < wtRefusedPause {
+			return "", s.rejected
+		}
+		// The script may be what Gofile didn't accept so fetch it again
+		s.rejected, s.generate, s.fetchErr = nil, nil, nil
+	}
 	if err := s.refusedElsewhere(now); err != nil {
 		// The script may be what Gofile no longer accepts
 		s.generate = nil
@@ -148,18 +154,18 @@ func elapsed(now, then time.Time) time.Duration {
 	return max(now.Sub(then), now.Round(0).Sub(then.Round(0)))
 }
 
-// reject stops the signer issuing any more tokens.
+// reject stops the signer issuing any more tokens for wtRefusedPause.
 //
 // It is called when Gofile refuses a token: sending more requests with
 // tokens it doesn't accept risks getting the IP banned. The other
-// rclone processes are told, so they don't issue tokens for
-// wtRefusedPause either.
+// rclone processes are told, so they don't issue tokens either.
 func (s *websiteTokenSigner) reject(err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.rejected == nil {
-		s.rejected = fserrors.NoRetryError(fmt.Errorf("%w so no more listings will be attempted (this happens if the token algorithm changed or if gofile blocks this IP address): %w", errTokenRefused, err))
+		s.rejected = fserrors.NoRetryError(fmt.Errorf("%w so no listings will be attempted for %v (this happens if the token algorithm changed or if gofile blocks this IP address): %w", errTokenRefused, wtRefusedPause, err))
 		now := s.now()
+		s.rejectedAt = now
 		_ = s.shared.update(func(saved *savedState) bool {
 			saved.TokenRefused, saved.TokenRefusedError = now, err.Error()
 			// The script may be what Gofile no longer accepts
@@ -233,15 +239,19 @@ func (s *websiteTokenSigner) fetch(ctx context.Context, client *http.Client) (sr
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fserrors.RetryError(err)
 	}
 	defer fs.CheckClose(resp.Body, &err)
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetching %s: HTTP status %s", s.scriptURL, resp.Status)
+		err = fmt.Errorf("fetching %s: HTTP status %s", s.scriptURL, resp.Status)
+		if fserrors.ShouldRetryHTTP(resp, retryErrorCodes) {
+			err = fserrors.RetryError(err)
+		}
+		return nil, err
 	}
 	src, err = io.ReadAll(io.LimitReader(resp.Body, wtMaxScriptSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", s.scriptURL, err)
+		return nil, fserrors.RetryError(fmt.Errorf("reading %s: %w", s.scriptURL, err))
 	}
 	if len(src) > wtMaxScriptSize {
 		return nil, fmt.Errorf("%s is bigger than %d bytes", s.scriptURL, wtMaxScriptSize)

@@ -118,14 +118,21 @@ func (c *listingCache) fetching(dirID string) (gen listingGen, done func()) {
 	}
 }
 
-// fetched returns the listing of dirID to use given items were fetched
-// with pages API calls since fetching returned gen, and caches it as put does.
+// merge returns the listing of dirID to use given items were fetched
+// since fetching or generation returned gen.
 //
 // It is items without the ones listed twice, which happens when the
 // folder changes between its pages, and with the items added since.
-func (c *listingCache) fetched(dirID, parentID string, items []api.Item, pages int, ttl time.Duration, gen listingGen) []api.Item {
+func (c *listingCache) merge(dirID string, items []api.Item, gen listingGen) []api.Item {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.merged(dirID, items, gen)
+}
+
+// merged does the work of merge.
+//
+// Call with the mutex held.
+func (c *listingCache) merged(dirID string, items []api.Item, gen listingGen) []api.Item {
 	listed := make(map[string]bool, len(items))
 	merged := make([]api.Item, 0, len(items))
 	merge := func(item *api.Item) {
@@ -142,6 +149,15 @@ func (c *listingCache) fetched(dirID, parentID string, items []api.Item, pages i
 			merge(&added.item)
 		}
 	}
+	return merged
+}
+
+// fetched is merge for a listing which took pages API calls to fetch,
+// which it caches as put does.
+func (c *listingCache) fetched(dirID, parentID string, items []api.Item, pages int, ttl time.Duration, gen listingGen) []api.Item {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	merged := c.merged(dirID, items, gen)
 	c.store(dirID, parentID, merged, pages, ttl, gen)
 	return merged
 }

@@ -423,3 +423,19 @@ far passare più dati. Misurato in Chrome dietro un proxy che fa lo stesso: prim
 Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui` e di
 `cmd/serve/webdav` passano sul ramo e il footprint rispetto a `v1.76.1` è a posto. La base upstream resta
 `v1.76.1`.
+
+## 27. Release `v1.76.1-webui.3`
+
+Correzioni di `gofilefree` dopo una revisione del backend, confrontato con la documentazione di Gofile e con
+il codice del sito. Quelle che potevano far perdere dati: l'elenco di una cartella privata, protetta da
+password o scaduta ora è un errore (risultava vuota, e un `sync` da lì avrebbe svuotato la destinazione), un
+elenco di più pagine viene riletto se la cartella cambia nel frattempo, e un download che Gofile rimanda a
+una pagina del sito dà un errore invece di salvare la pagina al posto del file. Un `access_token` non valido
+ferma solo il suo remote, e dopo un token del sito rifiutato gli elenchi riprendono dopo 10 minuti senza
+riavviare. Rinominare una cartella nello stesso posto avviene sul server. I dettagli sono in
+[gofilefree.md](gofilefree.md).
+
+Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `gofilefree`,
+`webui` e `cmd/serve/webdav` passano sul ramo e il footprint rispetto a `v1.76.1` è a posto; la suite di
+integrazione di `gofilefree` su un account gratuito vero è passata su `main`. La base upstream resta
+`v1.76.1`.

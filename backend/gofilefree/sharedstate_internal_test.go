@@ -210,7 +210,8 @@ func TestSharedStateConcurrent(t *testing.T) {
 	}))
 }
 
-// State which can't be shared is kept in memory without trying the files again
+// State which can't be shared is kept in memory without trying the files
+// again for a while
 func TestSharedStateDisabled(t *testing.T) {
 	// A file where the directory should be
 	dir := filepath.Join(t.TempDir(), "file")
@@ -237,4 +238,10 @@ func TestSharedStateDisabled(t *testing.T) {
 	require.NoError(t, th.wait(t.Context()))
 	require.NoError(t, th.wait(t.Context()))
 	assert.Equal(t, time.Second, clock.Slept())
+
+	// It is shared again once the files can be used
+	s.failed = s.failed.Add(-sharedRetryAfter)
+	require.NoError(t, s.update(func(*savedState) bool { return true }))
+	assert.NoError(t, s.err)
+	assert.FileExists(t, filepath.Join(dir, sharedStateFile))
 }

@@ -35,6 +35,9 @@ const (
 	sharedLockErrorTimeout = 200 * time.Millisecond
 	// sharedLockPoll is how often the lock file is tried.
 	sharedLockPoll = 5 * time.Millisecond
+	// sharedRetryAfter is how long the files aren't used for after they
+	// couldn't be.
+	sharedRetryAfter = 5 * time.Minute
 )
 
 // errNoSharedState is returned when there is no file to share state in.
@@ -65,13 +68,14 @@ type savedAccount struct {
 // by account rather than by process.
 //
 // The file is protected from concurrent use by a lock file. If it
-// can't be used the state is only kept in memory.
+// can't be used the state is only kept in memory until it can.
 //
 // A nil sharedState shares nothing. It is safe for concurrent use.
 type sharedState struct {
-	dir string
-	mu  sync.Mutex
-	err error // set once the files can't be used, they aren't tried again
+	dir    string
+	mu     sync.Mutex
+	err    error     // set if the files can't be used
+	failed time.Time // when err was set, they are tried again after sharedRetryAfter
 }
 
 // newSharedState makes a sharedState keeping its files in dir.
@@ -138,7 +142,7 @@ func (s *sharedState) update(fn func(state *savedState) (save bool)) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.err != nil {
+	if s.err != nil && time.Since(s.failed) < sharedRetryAfter {
 		return s.err
 	}
 	unlock, err := s.lock()
@@ -152,16 +156,22 @@ func (s *sharedState) update(fn func(state *savedState) (save bool)) error {
 		if err := s.write(state); err != nil {
 			// fn was called so this isn't an error for the caller
 			s.disable(err)
+			return nil
 		}
+		s.err = nil
 	}
 	return nil
 }
 
-// disable stops the files being used after err.
+// disable stops the files being used for sharedRetryAfter after err.
 //
 // Call with the mutex held.
 func (s *sharedState) disable(err error) {
-	s.err = err
+	first := s.err == nil
+	s.err, s.failed = err, time.Now()
+	if !first {
+		return
+	}
 	fs.Logf(nil, "gofilefree: not sharing rate limits with other rclone processes: %v", err)
 }
 

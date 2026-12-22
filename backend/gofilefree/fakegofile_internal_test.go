@@ -352,6 +352,7 @@ func TestFakeTokenRefused(t *testing.T) {
 			f, g := newFakeFs(t, time.Minute)
 			shared = newSharedState(t.TempDir())
 			signer.share(shared)
+			g.reply(fakeAccountID, http.StatusOK, fakeOK(fakeItem{"id": "account-id"}))
 			g.reply(fakeRootListing, http.StatusUnauthorized, fakeError(status))
 			for range 2 {
 				_, err := f.List(ctx, "")
@@ -1095,4 +1096,357 @@ func TestFakeMkdirRetried(t *testing.T) {
 	id, err = f.dirCache.FindDir(ctx, "other", false)
 	require.NoError(t, err)
 	assert.Equal(t, "d2", id)
+}
+
+// Gofile refusing the access token says nothing about the website token
+func TestFakeAccessTokenRefused(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	refused := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, fakeError("error-wrongToken"))
+	}
+	g.handle(fakeRootListing, refused)
+	g.handle(fakeAccountID, refused)
+	_, err := f.List(ctx, "")
+	assert.ErrorIs(t, err, errAccessToken)
+	assert.NotErrorIs(t, err, errTokenRefused)
+	assert.True(t, fserrors.IsNoRetryError(err))
+	assert.Equal(t, 1, g.hits(fakeRootListing))
+
+	// The other remotes carry on
+	g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false))
+	_, err = f.List(ctx, "")
+	require.NoError(t, err)
+}
+
+// A folder Gofile doesn't give access to isn't an empty one
+func TestFakeNoAccess(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false, fakeFolder("root-id", "d1", "dir")))
+	g.reply("GET /contents/d1", http.StatusOK, fakeOK(fakeItem{"id": "d1", "type": "folder", "canAccess": false, "public": false}))
+	_, err := f.List(ctx, "dir")
+	assert.ErrorIs(t, err, fs.ErrorPermissionDenied)
+	assert.ErrorIs(t, f.Rmdir(ctx, "dir"), fs.ErrorPermissionDenied)
+	assert.Zero(t, g.hits(fakeDelete))
+}
+
+// A listing whose folder changed between its pages is read again
+func TestFakeListShrank(t *testing.T) {
+	ctx := context.Background()
+	page := func(w http.ResponseWriter, total int, hasNextPage bool, names ...string) {
+		children := map[string]any{"null": nil}
+		for _, name := range names {
+			children[name] = fakeFile("root-id", name, name)
+		}
+		_, _ = io.WriteString(w, jsonOf(map[string]any{
+			"status":   "ok",
+			"data":     fakeItem{"id": "root-id", "type": "folder", "children": children},
+			"metadata": map[string]any{"hasNextPage": hasNextPage, "totalCount": total},
+		}))
+	}
+	for _, test := range []struct {
+		name  string
+		reply func(w http.ResponseWriter, try int, first bool)
+		want  []string // nil for errListingChanged
+		calls int
+	}{{
+		name: "Removed",
+		reply: func(w http.ResponseWriter, try int, first bool) {
+			switch {
+			case try == 1 && first:
+				page(w, 4, true, "a", "b")
+			case try == 1:
+				// a was removed so c moved to the first page
+				page(w, 3, false, "d")
+			case first:
+				page(w, 3, true, "b", "c")
+			default:
+				page(w, 3, false, "d")
+			}
+		},
+		want:  []string{"b", "c", "d"},
+		calls: 4,
+	}, {
+		name: "NotListed",
+		reply: func(w http.ResponseWriter, try int, first bool) {
+			// Gofile counts an item it doesn't list
+			if first {
+				page(w, 4, true, "a", "b")
+			} else {
+				page(w, 4, false, "c")
+			}
+		},
+		want:  []string{"a", "b", "c"},
+		calls: 4,
+	}, {
+		name: "KeepsChanging",
+		reply: func(w http.ResponseWriter, try int, first bool) {
+			if first {
+				page(w, 10-2*try, true, "a", "b")
+			} else {
+				page(w, 9-2*try, false, "c")
+			}
+		},
+		calls: 2 * listingTries,
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			f, g := newFakeFs(t, time.Minute)
+			g.handle(fakeRootListing, func(w http.ResponseWriter, r *http.Request) {
+				test.reply(w, (g.hits(fakeRootListing)+1)/2, r.URL.Query().Get("page") == "1")
+			})
+			entries, err := f.List(ctx, "")
+			if test.want == nil {
+				assert.ErrorIs(t, err, errListingChanged)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, test.want, entryNames(entries))
+				_, err = f.List(ctx, "")
+				require.NoError(t, err)
+			}
+			assert.Equal(t, test.calls, g.hits(fakeRootListing))
+		})
+	}
+}
+
+// Failing to fetch the website token script is retried
+func TestFakeScriptRetried(t *testing.T) {
+	ctx := context.Background()
+	const script = "GET /js/wt.obf.js"
+	f, g := newFakeFs(t, time.Minute)
+	signer.now = g.clock.Now
+	apiThrottle.setMinInterval(2 * time.Second)
+	g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false))
+	g.handle(script, func(w http.ResponseWriter, r *http.Request) {
+		if g.hits(script) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, fakeScript)
+	})
+	_, err := f.List(ctx, "")
+	require.NoError(t, err)
+	assert.Equal(t, 2, g.hits(script))
+	assert.GreaterOrEqual(t, g.clock.Slept(), wtRetryFetchNoScript)
+
+	// but not if trying again won't help
+	f, g = newFakeFs(t, time.Minute)
+	g.reply(script, http.StatusNotFound, "")
+	_, err = f.List(ctx, "")
+	require.Error(t, err)
+	assert.Equal(t, 1, g.hits(script))
+	assert.Zero(t, g.clock.Slept())
+}
+
+// The status is the error even if the data isn't what was expected
+func TestFakeErrorWithMessage(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false))
+	g.reply(fakeUpload, http.StatusOK, `{"data":"You reached the limit","status":"error-limits"}`)
+	_, err := f.upload(ctx, "a.txt")
+	assert.True(t, fserrors.IsFatalError(err), err)
+
+	g.handle(fakeAccount, func(w http.ResponseWriter, r *http.Request) {
+		if g.hits(fakeAccount) == 1 {
+			_, _ = io.WriteString(w, `{"data":"Slow down","status":"error-rateLimit"}`)
+			return
+		}
+		_, _ = io.WriteString(w, fakeOK(fakeItem{}))
+	})
+	_, err = f.About(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, throttlePause, g.clock.Slept())
+}
+
+// A page of the web site isn't taken for the file
+func TestFakeOpenWebPage(t *testing.T) {
+	ctx := context.Background()
+	const link, download = "https://store1.gofile.io/download/web/f1/a.txt", "GET /download/web/f1/a.txt"
+	for _, host := range []string{"gofile.io", "www.gofile.io"} {
+		f, g := newFakeFs(t, time.Minute)
+		g.reply("GET /contents/f1", http.StatusOK, fakeOK(fakeFile("root-id", "f1", "a.txt")))
+		g.handle(download, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://"+host+"/d/f1", http.StatusFound)
+		})
+		o := &Object{fs: f, remote: "a.txt", id: "f1", dirID: "root-id", size: 5, url: link}
+		_, err := o.Open(ctx)
+		assert.ErrorIs(t, err, errWebPage)
+		assert.Equal(t, 1, g.hits(download), "the same link shouldn't be tried again")
+		assert.Equal(t, 1, g.hits("GET /contents/f1"))
+	}
+
+	// Another server is followed
+	f, g := newFakeFs(t, time.Minute)
+	g.handle(download, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://store2.gofile.io/other", http.StatusFound)
+	})
+	g.reply("GET /other", http.StatusOK, "hello")
+	o := &Object{fs: f, remote: "a.txt", id: "f1", dirID: "root-id", size: 5, url: link}
+	in, err := o.Open(ctx)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+}
+
+// A link which stopped working is looked up again
+func TestFakeOpenStaleLink(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	g.reply("GET /download/web/f1/old.txt", http.StatusNotFound, "File not found")
+	g.reply("GET /download/web/f1/new.txt", http.StatusOK, "hello")
+	g.reply("GET /contents/f1", http.StatusOK, fakeOK(fakeFile("root-id", "f1", "new.txt")))
+	stale := func() *Object {
+		return &Object{fs: f, remote: "old.txt", id: "f1", dirID: "root-id", size: 5, url: "https://store1.gofile.io/download/web/f1/old.txt"}
+	}
+	o := stale()
+	for range 2 {
+		in, err := o.Open(ctx)
+		require.NoError(t, err)
+		require.NoError(t, in.Close())
+	}
+	assert.Equal(t, 1, g.hits("GET /download/web/f1/old.txt"))
+	assert.Equal(t, 1, g.hits("GET /contents/f1"))
+
+	// The file was removed
+	g.reply("GET /contents/f1", http.StatusOK, fakeError("error-notFound"))
+	_, err := stale().Open(ctx)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	assert.Equal(t, 2, g.hits("GET /contents/f1"))
+}
+
+// Concurrent downloads of an object share the lookup of its link
+func TestFakeOpenConcurrent(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	g.reply("GET /contents/f1", http.StatusOK, fakeOK(fakeFile("root-id", "f1", "a.txt")))
+	g.reply("GET /download/web/f1/a.txt", http.StatusOK, "hello")
+	o := &Object{fs: f, remote: "a.txt", id: "f1", dirID: "root-id", size: 5}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			in, err := o.Open(ctx, &fs.RangeOption{Start: 0, End: 1})
+			if assert.NoError(t, err) {
+				assert.NoError(t, in.Close())
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, 1, g.hits("GET /contents/f1"))
+}
+
+// Directories are renamed server-side within the same directory
+func TestFakeDirMove(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false,
+		fakeFolder("root-id", "d1", "dir"), fakeFolder("root-id", "d2", "other")))
+	g.reply("GET /contents/d1", http.StatusOK, fakeListing("d1", false, fakeFile("d1", "f1", "a.txt")))
+	g.reply("PUT /contents/d1/update", http.StatusOK, fakeOK(fakeFolder("root-id", "d1", "renamed")))
+	_, err := f.List(ctx, "dir")
+	require.NoError(t, err)
+
+	assert.Equal(t, fs.ErrorDirExists, f.DirMove(ctx, f, "dir", "other"))
+	assert.Equal(t, fs.ErrorCantDirMove, f.DirMove(ctx, f, "dir", "other/dir"))
+	assert.Equal(t, fs.ErrorCantDirMove, f.DirMove(ctx, f, "dir", "new/dir"))
+	assert.Zero(t, g.hits(fakeCreate), "directories shouldn't be made for a move which can't be done")
+	assert.Equal(t, fs.ErrorDirNotFound, f.DirMove(ctx, f, "missing", "renamed"))
+	assert.Zero(t, g.hits("PUT /contents/d1/update"))
+
+	require.NoError(t, f.DirMove(ctx, f, "dir", "renamed"))
+	assert.JSONEq(t, `{"attribute":"name","attributeValue":"renamed"}`, g.received("PUT /contents/d1/update")[0].body)
+	_, err = f.List(ctx, "dir")
+	assert.ErrorIs(t, err, fs.ErrorDirNotFound)
+	entries, err := f.List(ctx, "renamed")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"renamed/a.txt"}, entryNames(entries))
+	assert.Equal(t, 1, g.hits(fakeRootListing), "the listing should be kept up to date")
+}
+
+// A directory removed outside rclone is made again when needed
+func TestFakeDirRemovedElsewhere(t *testing.T) {
+	ctx := context.Background()
+	newRemoved := func(t *testing.T) (*Fs, *fakeGofile) {
+		f, g := newFakeFs(t, time.Minute)
+		g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false, fakeFolder("root-id", "d1", "dir")))
+		g.reply("GET /contents/d1", http.StatusOK, fakeListing("d1", false))
+		_, err := f.List(ctx, "dir")
+		require.NoError(t, err)
+		g.clock.Advance(time.Hour)
+		g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false))
+		g.reply("GET /contents/d1", http.StatusOK, fakeError("error-notFound"))
+		g.handle(fakeCreate, func(w http.ResponseWriter, r *http.Request) {
+			var request api.CreateFolderRequest
+			_ = json.NewDecoder(r.Body).Decode(&request)
+			if request.ParentFolderID == "d1" {
+				_, _ = io.WriteString(w, fakeError("error-notFound"))
+				return
+			}
+			_, _ = io.WriteString(w, fakeOK(fakeFolder(request.ParentFolderID, "new-"+request.FolderName, request.FolderName)))
+		})
+		g.handle(fakeUpload, func(w http.ResponseWriter, r *http.Request) {
+			if r.FormValue("folderId") == "d1" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"data":"The destination folder does not exist","status":"error-notFound"}`)
+				return
+			}
+			_, _ = io.WriteString(w, fakeOK(fakeFile(r.FormValue("folderId"), "f1", "a.txt")))
+		})
+		return f, g
+	}
+
+	t.Run("List", func(t *testing.T) {
+		f, g := newRemoved(t)
+		_, err := f.List(ctx, "dir")
+		assert.ErrorIs(t, err, fs.ErrorDirNotFound)
+		require.NoError(t, f.Mkdir(ctx, "dir"))
+		assert.Equal(t, 1, g.hits(fakeCreate))
+	})
+	t.Run("NewObject", func(t *testing.T) {
+		f, _ := newRemoved(t)
+		_, err := f.NewObject(ctx, "dir/a.txt")
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		o, err := f.upload(ctx, "dir/a.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "new-dir", o.dirID)
+	})
+	t.Run("Upload", func(t *testing.T) {
+		f, _ := newRemoved(t)
+		_, err := f.upload(ctx, "dir/a.txt")
+		assert.True(t, fserrors.IsRetryError(err), err)
+		o, err := f.upload(ctx, "dir/a.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "new-dir", o.dirID)
+	})
+	t.Run("MkdirIn", func(t *testing.T) {
+		f, g := newRemoved(t)
+		require.NoError(t, f.Mkdir(ctx, "dir/sub"))
+		id, err := f.dirCache.FindDir(ctx, "dir/sub", false)
+		require.NoError(t, err)
+		assert.Equal(t, "new-sub", id)
+		assert.Equal(t, 2, g.hits(fakeCreate))
+	})
+}
+
+// Gofile takes a modification time of 0 as not set when uploading
+func TestFakeUploadEpoch(t *testing.T) {
+	ctx := context.Background()
+	f, g := newFakeFs(t, time.Minute)
+	uploaded, updated := fakeFile("root-id", "f1", "a.txt"), fakeFile("root-id", "f1", "a.txt")
+	uploaded["modTime"], updated["modTime"] = 1700000000, 0
+	g.reply(fakeRootListing, http.StatusOK, fakeListing("root-id", false))
+	g.reply(fakeUpload, http.StatusOK, fakeOK(uploaded))
+	g.reply("PUT /contents/f1/update", http.StatusOK, fakeOK(updated))
+	_, err := f.List(ctx, "")
+	require.NoError(t, err)
+
+	epoch := time.Unix(0, 0)
+	src := object.NewStaticObjectInfo("a.txt", epoch, 5, true, nil, nil)
+	o, err := f.PutUnchecked(ctx, strings.NewReader("hello"), src)
+	require.NoError(t, err)
+	assert.True(t, epoch.Equal(o.ModTime(ctx)), o.ModTime(ctx))
+	assert.JSONEq(t, `{"attribute":"modTime","attributeValue":0}`, g.received("PUT /contents/f1/update")[0].body)
+	o, err = f.NewObject(ctx, "a.txt")
+	require.NoError(t, err)
+	assert.True(t, epoch.Equal(o.ModTime(ctx)), "the cached listing should be kept up to date")
 }

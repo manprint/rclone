@@ -52,11 +52,26 @@ const (
 	lookupRecheckAge = 30 * time.Second
 	// deleteBatchSize is the most items removed with one API call.
 	deleteBatchSize = 100
+	// listingTries is how many times a listing of more than one page is
+	// read if the folder keeps changing between its pages.
+	listingTries = 3
 	// linkFrozen and linkOverloaded are the download links given to the
 	// files Gofile says can't be downloaded, as it isn't always known
 	// from their links.
 	linkFrozen     = "frozen:"
 	linkOverloaded = "overloaded:"
+)
+
+var (
+	// errAccessToken is returned when Gofile refuses the access token.
+	errAccessToken = errors.New("gofile refused the access_token, which may have been reset - get the current one from the web control panel")
+	// errNoAccess is returned for a folder or file Gofile doesn't give access to.
+	errNoAccess = fmt.Errorf("%w: it is private, protected by a password or expired", fs.ErrorPermissionDenied)
+	// errWebPage is returned for a download which Gofile answers with a
+	// page of its web site.
+	errWebPage = errors.New("can't download - Gofile sent a page of its web site instead of the file, as it does when the account isn't allowed to download it")
+	// errListingChanged is returned when a folder can't be listed as it keeps changing.
+	errListingChanged = errors.New("the folder keeps changing while it is being listed")
 )
 
 // listingGroup makes concurrent listings of the same folder share API calls
@@ -244,7 +259,9 @@ type Object struct {
 	dirID    string    // ID of the object's directory
 	mimeType string    // mime type of the object
 	md5      string    // MD5 of the object content
-	url      string    // where to download this object
+
+	urlMu sync.Mutex // protects url, held while looking for it
+	url   string     // where to download this object
 }
 
 // Directory describes a gofile directory
@@ -381,9 +398,22 @@ type statusResponse interface {
 // status of the response is returned as an error.
 func (f *Fs) call(ctx context.Context, opts *rest.Opts, request any, response statusResponse) (*http.Response, error) {
 	resp, err := f.srv.CallJSON(ctx, opts, request, response)
-	err = response.Err(err)
+	err = responseError(response, err)
 	recordCall(ctx, apiThrottle, resp, err)
 	return resp, err
+}
+
+// responseError returns the error of a call which returned response and err.
+//
+// Some errors have a message where the data should be, so the status is
+// used even if the data couldn't be decoded.
+func responseError(response statusResponse, err error) error {
+	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		if statusErr, ok := errors.AsType[api.Error](response.Err(nil)); ok && strings.HasPrefix(statusErr.Status, "error-") {
+			return statusErr
+		}
+	}
+	return response.Err(err)
 }
 
 // callAPI calls the API with call once apiThrottle allows it
@@ -433,6 +463,7 @@ func (f *Fs) change(ctx context.Context, dirID string, opts *rest.Opts, request 
 // with linkFrozen or linkOverloaded.
 type contents struct {
 	*api.Contents
+	noAccess bool // set if Gofile doesn't give access to the item, which looks empty
 }
 
 // noDownload is why an item can't be downloaded. The values are read
@@ -457,24 +488,28 @@ func (n noDownload) link(link string) string {
 }
 
 // UnmarshalJSON decodes data into c
-func (c contents) UnmarshalJSON(data []byte) error {
+func (c *contents) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, c.Contents); err != nil {
 		return err
 	}
 	var state struct {
 		Data struct {
 			noDownload
-			Children map[string]noDownload `json:"children"`
+			CanAccess *bool                 `json:"canAccess"`
+			Children  map[string]noDownload `json:"children"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
 		return err
 	}
+	c.noAccess = state.Data.CanAccess != nil && !*state.Data.CanAccess
 	c.Data.Link = state.Data.link(c.Data.Link)
 	for id, child := range c.Data.Children {
-		if child != nil {
-			child.Link = state.Data.Children[id].link(child.Link)
+		if child == nil {
+			delete(c.Data.Children, id)
+			continue
 		}
+		child.Link = state.Data.Children[id].link(child.Link)
 	}
 	return nil
 }
@@ -487,8 +522,12 @@ func (c contents) UnmarshalJSON(data []byte) error {
 // rate limiter much sooner.
 //
 // Gofile answers error-notPremium or error-wrongToken when it doesn't
-// accept the token. This stops any further listings rather than risk
-// the IP being banned.
+// accept the token. This stops any further listings for a while rather
+// than risk the IP being banned. It answers error-wrongToken when it
+// doesn't accept the access token too, which returns errAccessToken and
+// says nothing about the other remotes.
+//
+// It returns errNoAccess if Gofile doesn't give access to id.
 func (f *Fs) getContents(ctx context.Context, id string, params url.Values, result *api.Contents, retryNotFound bool) error {
 	params.Set("sortField", "name")
 	params.Set("sortDirection", "1")
@@ -505,7 +544,7 @@ func (f *Fs) getContents(ctx context.Context, id string, params url.Values, resu
 		// Sign each attempt just before sending as the token depends on the time
 		wt, err := signer.token(ctx, f.client, f.userAgent, f.opt.AccessToken)
 		if err != nil {
-			return false, err
+			return fserrors.IsRetryError(err), err
 		}
 		opts.ExtraHeaders = map[string]string{
 			"X-Website-Token": wt,
@@ -514,8 +553,12 @@ func (f *Fs) getContents(ctx context.Context, id string, params url.Values, resu
 			"Referer":         webOrigin + "/",
 		}
 		*result = api.Contents{}
-		resp, err := f.call(ctx, &opts, nil, &contents{result})
-		if isAPIErr(err, "error-notPremium") || isAPIErr(err, "error-wrongToken") {
+		response := contents{Contents: result}
+		resp, err := f.call(ctx, &opts, nil, &response)
+		if err == nil && response.noAccess {
+			return false, errNoAccess
+		}
+		if isAPIErr(err, "error-notPremium") {
 			return false, signer.reject(err)
 		}
 		// Retry not found errors - when looking for an ID it should really exist
@@ -524,7 +567,24 @@ func (f *Fs) getContents(ctx context.Context, id string, params url.Values, resu
 		}
 		return shouldRetry(ctx, resp, err)
 	})
+	if isAPIErr(err, "error-wrongToken") {
+		if tokenErr := f.checkAccessToken(ctx); tokenErr != nil {
+			return tokenErr
+		}
+		return signer.reject(err)
+	}
 	return err
+}
+
+// checkAccessToken returns errAccessToken if Gofile refuses the access
+// token, or nil if it accepts it or doesn't say.
+func (f *Fs) checkAccessToken(ctx context.Context) error {
+	var result api.AccountsGetID
+	_, err := f.callAPI(ctx, &rest.Opts{Method: "GET", Path: "/accounts/getid"}, nil, &result)
+	if isAPIErr(err, "error-wrongToken") || isAPIErr(err, "error-token") {
+		return fserrors.NoRetryError(fmt.Errorf("%w: %w", errAccessToken, err))
+	}
+	return ctx.Err()
 }
 
 // readMetaDataForPath reads the metadata from the path
@@ -545,6 +605,10 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, path string) (info *api.It
 		}
 		return false
 	})
+	if err == fs.ErrorDirNotFound {
+		f.forgetDir(directoryID, false)
+		return nil, fs.ErrorObjectNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -555,13 +619,16 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, path string) (info *api.It
 }
 
 // readMetaDataForID reads the metadata for the ID given
-func (f *Fs) readMetaDataForID(ctx context.Context, id string) (info *api.Item, err error) {
+//
+// Set retryNotFound if the ID should exist but may be too new for Gofile
+// to find it yet.
+func (f *Fs) readMetaDataForID(ctx context.Context, id string, retryNotFound bool) (info *api.Item, err error) {
 	params := url.Values{
 		"page":     {"1"},
 		"pageSize": {"1"}, // not interested in children so just ask for 1
 	}
 	var result api.Contents
-	err = f.getContents(ctx, id, params, &result, true)
+	err = f.getContents(ctx, id, params, &result, retryNotFound)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get item info: %w", err)
 	}
@@ -806,7 +873,36 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
 		}
 		return false
 	})
+	if err == fs.ErrorDirNotFound {
+		f.forgetDir(pathID, true)
+	}
 	return pathIDOut, found, err
+}
+
+// forgetDir forgets the folder dirID, which Gofile doesn't have any
+// more, so it is looked up by name or made again when next needed.
+//
+// locked must be set when called by f.dirCache, as its root can't be
+// forgotten then. It returns true if dirID was forgotten.
+func (f *Fs) forgetDir(dirID string, locked bool) bool {
+	listings.invalidate(dirID)
+	dir, ok := f.dirCache.GetInv(dirID)
+	if !ok || (dir == "" && locked) {
+		return false
+	}
+	f.dirCache.FlushDir(dir)
+	return true
+}
+
+// retryMissingDir calls fn, which makes directories with f.dirCache,
+// again if it found that one of the directories cached doesn't exist.
+func (f *Fs) retryMissingDir(fn func() error) error {
+	err := fn()
+	if err == fs.ErrorDirNotFound {
+		f.dirCache.ResetRoot()
+		err = fn()
+	}
+	return err
 }
 
 // createDir makes a directory with pathID as parent and name leaf and modTime
@@ -835,6 +931,10 @@ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, modTime time.Ti
 		})
 		return found, err
 	})
+	if isAPIErr(err, "error-notFound") {
+		f.forgetDir(pathID, true)
+		return nil, fs.ErrorDirNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create folder: %w", limitError(err))
 	}
@@ -863,6 +963,44 @@ func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (newID string, 
 // Should return true to finish processing
 type listAllFn func(*api.Item) bool
 
+// folderListing is a listing of a folder read by readListing
+type folderListing struct {
+	items    []api.Item
+	parentID string // ID of the parent folder
+	pages    int    // number of API calls it took
+	total    int    // number of items Gofile says the folder has, 0 if it doesn't
+	shrank   bool   // set if items were removed while it was read
+}
+
+// readListing reads the whole listing of dirID from the API.
+//
+// Removing an item moves the ones after it to the previous page, so the
+// listing may lack some of the items if it shrank.
+func (f *Fs) readListing(ctx context.Context, dirID string) (l folderListing, err error) {
+	params := url.Values{}
+	for {
+		l.pages++
+		params.Set("page", strconv.Itoa(l.pages))
+		params.Set("pageSize", strconv.Itoa(f.opt.ListChunk))
+		var result api.Contents
+		err := f.getContents(ctx, dirID, params, &result, false)
+		if err != nil {
+			return l, err
+		}
+		l.parentID = result.Data.ParentFolder
+		l.shrank = l.shrank || result.Metadata.TotalCount < l.total
+		l.total = result.Metadata.TotalCount
+		for _, item := range result.Data.Children {
+			l.items = append(l.items, *item)
+		}
+		// An empty page is the end whatever Gofile says, so a
+		// listing can't go on for ever
+		if !result.Metadata.HasNextPage || len(result.Data.Children) == 0 {
+			return l, nil
+		}
+	}
+}
+
 // fetchListing reads the whole listing of dirID from the API, using
 // the listing cache if possible.
 //
@@ -885,29 +1023,25 @@ func (f *Fs) fetchListing(ctx context.Context, dirID string) (items []api.Item, 
 		ctx := context.WithoutCancel(ctx)
 		gen, done := listings.fetching(dirID)
 		defer done()
-		var items []api.Item
-		var parentID string
-		params := url.Values{}
-		page := 1
-		for ; ; page++ {
-			params.Set("page", strconv.Itoa(page))
-			params.Set("pageSize", strconv.Itoa(f.opt.ListChunk))
-			var result api.Contents
-			err := f.getContents(ctx, dirID, params, &result, false)
+		lastMissing := 0
+		for try := 1; ; try++ {
+			l, err := f.readListing(ctx, dirID)
 			if err != nil {
 				return nil, err
 			}
-			parentID = result.Data.ParentFolder
-			for _, item := range result.Data.Children {
-				items = append(items, *item)
+			missing := l.total - len(listings.merge(dirID, l.items, gen))
+			// Items missing from two listings in a row are ones Gofile
+			// counts but doesn't list
+			if l.pages == 1 || (!l.shrank && (missing <= 0 || missing == lastMissing)) {
+				return listings.fetched(dirID, l.parentID, l.items, l.pages, ttl, gen), nil
 			}
-			// An empty page is the end whatever Gofile says, so a
-			// listing can't go on for ever
-			if !result.Metadata.HasNextPage || len(result.Data.Children) == 0 {
-				break
+			if try >= listingTries {
+				return nil, errListingChanged
 			}
+			fs.Debugf(f, "Folder changed while it was being listed, listing it again")
+			lastMissing = missing
+			gen = listings.generation(dirID)
 		}
-		return listings.fetched(dirID, parentID, items, page, ttl, gen), nil
 	})
 	select {
 	case <-ctx.Done():
@@ -1019,6 +1153,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		entries = append(entries, entry)
 		return false
 	})
+	if err == fs.ErrorDirNotFound {
+		f.forgetDir(directoryID, false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1068,8 +1205,10 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 
 // Mkdir creates the container if it doesn't exist
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-	_, err := f.dirCache.FindDir(ctx, dir, true)
-	return err
+	return f.retryMissingDir(func() error {
+		_, err := f.dirCache.FindDir(ctx, dir, true)
+		return err
+	})
 }
 
 // DirSetModTime sets the directory modtime for dir
@@ -1248,6 +1387,7 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		var result api.Contents
 		err := f.getContents(ctx, rootID, url.Values{"page": {"1"}, "pageSize": {"1"}}, &result, false)
 		if isAPIErr(err, "error-notFound") {
+			f.forgetDir(rootID, false)
 			return fs.ErrorDirNotFound
 		}
 		if err != nil {
@@ -1322,7 +1462,7 @@ func (f *Fs) About(ctx context.Context) (usage *fs.Usage, err error) {
 	// Accounts without Premium have no storage limit
 	if total := result.Data.SubscriptionLimitStorage; total > 0 {
 		usage.Total = fs.NewUsageValue(total)
-		usage.Free = fs.NewUsageValue(total - used)
+		usage.Free = fs.NewUsageValue(max(total-used, 0))
 	}
 	return usage, nil
 }
@@ -1350,7 +1490,7 @@ func (f *Fs) patch(ctx context.Context, dirID, id, attribute string, value any) 
 			// The link has the name in it
 			item.Link = result.Data.Link
 		}
-		if result.Data.ModTime != 0 {
+		if result.Data.ModTime != 0 || attribute == "modTime" {
 			item.ModTime = result.Data.ModTime
 		}
 	})
@@ -1419,6 +1559,44 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	return dstObj, nil
 }
 
+// DirMove moves src, srcRemote to this remote at dstRemote
+// using server-side move operations.
+//
+// Moving between directories needs Premium, so only renames within
+// the same directory are done server-side.
+//
+// Will only be called if src.Fs().Name() == f.Name()
+//
+// If it isn't possible then return fs.ErrorCantDirMove
+//
+// If destination exists then return fs.ErrorDirExists
+func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+	srcFs, ok := src.(*Fs)
+	if !ok {
+		fs.Debugf(src, "Can't move directory - not same remote type")
+		return fs.ErrorCantDirMove
+	}
+	// Checked first as f.dirCache.DirMove makes the parent of dstRemote
+	if path.Dir(path.Join(srcFs.root, srcRemote)) != path.Dir(path.Join(f.root, dstRemote)) {
+		fs.Debugf(src, "Can't move directory - moving between directories needs Premium")
+		return fs.ErrorCantDirMove
+	}
+	srcID, srcDirectoryID, _, dstDirectoryID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
+	if err != nil {
+		return err
+	}
+	if srcDirectoryID != dstDirectoryID {
+		fs.Debugf(src, "Can't move directory - moving between directories needs Premium")
+		return fs.ErrorCantDirMove
+	}
+	_, err = f.rename(ctx, srcDirectoryID, srcID, dstLeaf)
+	if err != nil {
+		return err
+	}
+	srcFs.dirCache.FlushDir(srcRemote)
+	return nil
+}
+
 // DirCacheFlush resets the directory cache - used in testing as an
 // optional interface
 func (f *Fs) DirCacheFlush() {
@@ -1472,7 +1650,9 @@ func (o *Object) setMetaDataAny(info *api.Item) {
 	o.dirID = info.ParentFolder
 	o.mimeType = info.MimeType
 	o.md5 = info.MD5
+	o.urlMu.Lock()
 	o.url = info.Link
+	o.urlMu.Unlock()
 }
 
 // setMetaData sets the metadata from info
@@ -1495,7 +1675,7 @@ func (o *Object) setMetaData(info *api.Item) (err error) {
 func (o *Object) readMetaData(ctx context.Context) (err error) {
 	var info *api.Item
 	if o.id != "" {
-		info, err = o.fs.readMetaDataForID(ctx, o.id)
+		info, err = o.fs.readMetaDataForID(ctx, o.id, true)
 	} else {
 		info, err = o.fs.readMetaDataForPath(ctx, o.remote)
 	}
@@ -1527,41 +1707,62 @@ func (o *Object) Storable() bool {
 	return true
 }
 
-// Open an object for read
-func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.ReadCloser, err error) {
-	if o.id == "" {
-		return nil, errors.New("can't download - no id")
-	}
+// link returns where to download the object, looking for it if it isn't
+// known or if it is stale, which is a link which doesn't work or "".
+//
+// It returns an error if Gofile says the object can't be downloaded.
+func (o *Object) link(ctx context.Context, stale string) (string, error) {
+	o.urlMu.Lock()
+	defer o.urlMu.Unlock()
 	if o.url == "" {
 		// Uploads and renames return an Object with no url, so find it
 		// here if needed, in a cached listing to save an API call if possible
 		o.url = listings.link(o.dirID, o.id)
 	}
-	if o.url == "" {
-		err = o.readMetaData(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("read metadata: %w", err)
+	if o.url == stale {
+		info, err := o.fs.readMetaDataForID(ctx, o.id, stale == "")
+		if isAPIErr(err, "error-notFound") {
+			err = fs.ErrorObjectNotFound
 		}
+		if err != nil {
+			return "", fmt.Errorf("read metadata: %w", err)
+		}
+		o.url = info.Link
 		listings.setLink(o.id, o.url)
 	}
 	switch o.url {
 	case "":
-		return nil, errors.New("can't download - Gofile gave no link for the file")
+		return "", errors.New("can't download - Gofile gave no link for the file")
 	case linkFrozen:
-		return nil, fserrors.NoRetryError(errors.New("can't download - Gofile moved the file to cold storage as it wasn't downloaded for too long, and only gives it back with Premium"))
+		return "", fserrors.NoRetryError(errors.New("can't download - Gofile moved the file to cold storage as it wasn't downloaded for too long, and only gives it back with Premium"))
 	case linkOverloaded:
 		// Looked up again by the next Open as it may be over by then
 		o.url = ""
-		return nil, errors.New("can't download - the Gofile server holding the file is overloaded so downloads without Premium are paused, try again later")
+		return "", errors.New("can't download - the Gofile server holding the file is overloaded so downloads without Premium are paused, try again later")
 	}
-	fs.FixRangeOption(options, o.size)
+	return o.url, nil
+}
+
+// refuseWebPage is a CheckRedirect function which returns errWebPage
+// for the web site, as its pages would be taken for the file.
+func refuseWebPage(req *http.Request, via []*http.Request) error {
+	if "https://"+strings.TrimPrefix(req.URL.Hostname(), "www.") == webOrigin {
+		return errWebPage
+	}
+	return rest.RefuseHTTPSDowngradeRedirectFn(req, via)
+}
+
+// download reads the object from link.
+//
+// stale is set if it failed in a way which may be due to an old link.
+func (o *Object) download(ctx context.Context, link string, options []fs.OpenOption) (in io.ReadCloser, stale bool, err error) {
 	var resp *http.Response
 	opts := rest.Opts{
-		Method:  "GET",
-		RootURL: o.url,
-		Options: options,
+		Method:        "GET",
+		RootURL:       link,
+		Options:       options,
+		CheckRedirect: refuseWebPage,
 	}
-
 	err = o.fs.pacer.Call(func() (bool, error) {
 		if err := downloadThrottle.wait(ctx); err != nil {
 			return false, err
@@ -1571,9 +1772,37 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
+		stale = errors.Is(err, errWebPage) || (resp != nil && resp.StatusCode == http.StatusNotFound)
+		return nil, stale, err
+	}
+	return resp.Body, false, nil
+}
+
+// Open an object for read
+func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.ReadCloser, err error) {
+	if o.id == "" {
+		return nil, errors.New("can't download - no id")
+	}
+	link, err := o.link(ctx, "")
+	if err != nil {
 		return nil, err
 	}
-	return resp.Body, err
+	fs.FixRangeOption(options, o.size)
+	in, stale, err := o.download(ctx, link, options)
+	if !stale {
+		return in, err
+	}
+	// The link has the name of the file and of its server in it, which
+	// may have changed
+	newLink, linkErr := o.link(ctx, link)
+	if linkErr != nil {
+		return nil, linkErr
+	}
+	if newLink == link {
+		return nil, err
+	}
+	in, _, err = o.download(ctx, newLink, options)
+	return in, err
 }
 
 // removeReplaced removes the object oldID which newItem was uploaded to
@@ -1616,7 +1845,11 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	modTime := src.ModTime(ctx)
 
 	// Create the directory for the object if it doesn't exist
-	leaf, directoryID, err := o.fs.dirCache.FindPath(ctx, remote, true)
+	var leaf, directoryID string
+	err = o.fs.retryMissingDir(func() (err error) {
+		leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, true)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -1643,7 +1876,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 		sent = true
 		resp, err = o.fs.srv.CallJSON(ctx, &opts, nil, &result)
-		err = result.Err(err)
+		err = responseError(&result, err)
 		recordCall(ctx, uploadThrottle, resp, err)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1651,6 +1884,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		if sent && !refused(resp, err) {
 			// The file may have been uploaded
 			listings.invalidate(directoryID)
+		}
+		if isAPIErr(err, "error-notFound") && o.fs.forgetDir(directoryID, false) {
+			// The directory is made again if the upload is tried again
+			err = fserrors.RetryError(err)
 		}
 		return fmt.Errorf("failed to upload file: %w", limitError(err))
 	}
@@ -1663,7 +1900,12 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return err
 		}
 	}
-	return o.setMetaData(&result.Data)
+	err = o.setMetaData(&result.Data)
+	if err == nil && modTime.Unix() == 0 {
+		// Gofile takes 0 as not set when uploading
+		err = o.SetModTime(ctx, modTime)
+	}
+	return err
 }
 
 // Remove an object
@@ -1732,6 +1974,7 @@ var (
 	_ fs.PutUncheckeder  = (*Fs)(nil)
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.Mover           = (*Fs)(nil)
+	_ fs.DirMover        = (*Fs)(nil)
 	_ fs.DirCacheFlusher = (*Fs)(nil)
 	_ fs.DirSetModTimer  = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)

@@ -48,8 +48,11 @@ Opzioni avanzate:
   senza accesso a rete e file. Lo riscarica ogni ora e non usa mai uno script più vecchio di 6 ore, contando
   anche il tempo in cui il computer è sospeso: Gofile banna l'IP di chi usa un segreto ritirato.
 - **Token rifiutato**: se Gofile risponde `error-notPremium` o `error-wrongToken` a un elenco firmato, il
-  backend non fa altri elenchi fino al riavvio, invece di insistere con token che Gofile non accetta. Gli
-  altri processi rclone non fanno elenchi per 10 minuti.
+  backend non fa altri elenchi per 10 minuti, invece di insistere con token che Gofile non accetta, e
+  nemmeno gli altri processi rclone. Poi riscarica lo script e riprova, senza bisogno di riavviare.
+- **`access_token` non valido** (per esempio resettato dal sito): anche qui Gofile risponde
+  `error-wrongToken`. Il backend controlla quale dei due token è stato rifiutato: se è l'`access_token` dà
+  un errore che lo dice, e gli altri remote continuano a funzionare.
 - **Limiti di chiamate**: Gofile limita le chiamate API per IP e per account (circa 60 al minuto, misurato:
   i numeri non sono pubblicati) e, superato il limite, le rifiuta tutte per un minuto. Il backend fa al
   massimo una chiamata ogni 2 secondi. Dopo un `429`, o un `error-rateLimit` con qualsiasi stato HTTP,
@@ -68,13 +71,17 @@ Opzioni avanzate:
   lanciano rclone molte volte, come RcloneBrowser che lancia un `rclone lsjson` per ogni cartella aperta.
   Nella cartella finiscono anche `account_id` e `root_folder_id` di ogni token (non il token), così non
   vengono richiesti a Gofile a ogni avvio quando rclone non può scriverli nel file di configurazione. Se la
-  cartella non è scrivibile ogni processo rispetta i limiti per conto suo.
+  cartella non è scrivibile ogni processo rispetta i limiti per conto suo, e la riprova dopo 5 minuti.
 - **Cache degli elenchi**: gli elenchi restano in cache per un minuto e vengono aggiornati con le modifiche
   fatte da rclone, anche quelle fatte mentre l'elenco veniva letto. Un file aggiunto da fuori compare alla
   scadenza; cercando un file che non è in un elenco letto da più di 30 secondi (per ogni pagina dell'elenco)
   rclone rilegge l'elenco, così un upload non duplica un file aggiunto da fuori. Prima di rimuovere una
   cartella rclone chiede sempre a Gofile se è vuota, con una sola chiamata. Una cartella appena creata da
   rclone è vuota e non viene elencata.
+- **Elenchi di più pagine**: se la cartella cambia mentre viene letta, un file può finire in una pagina già
+  letta. Il backend confronta il numero di elementi con quello dichiarato da Gofile e rilegge l'elenco, fino
+  a 3 volte; se continua a cambiare dà un errore invece di un elenco incompleto.
+- **Cartelle rimosse da fuori**: se una cartella è stata cancellata dal sito, rclone la ricrea quando serve.
 - **Cancellazioni**: i file e le cartelle cancellati nello stesso momento vengono cancellati con una sola
   chiamata ogni 100 elementi, come fa il sito.
 - **Sovrascrittura**: Gofile non sovrascrive i file: rclone carica il nuovo e cancella il vecchio. Se il
@@ -99,10 +106,12 @@ Per fare meno chiamate:
   (`error-limits`) rclone si ferma con un errore fatale, perché non si può caricare altro.
 - Gofile sposta in "cold storage" i file non scaricati da troppo tempo e li restituisce solo con Premium, e
   sospende i download senza Premium dai server sovraccarichi: in entrambi i casi il download fallisce con un
-  errore che lo dice.
+  errore che lo dice. Lo stesso se Gofile manda una pagina del sito al posto del file.
+- L'elenco di una cartella privata, protetta da password o scaduta è un errore. Se risultasse vuota, un `sync`
+  da quella cartella svuoterebbe la destinazione.
 - Niente copia lato server, link pubblici (`rclone link`) ed elenchi ricorsivi (`--fast-list`).
-- Lo spostamento lato server è solo una rinomina nella stessa cartella. Spostare un file in un'altra
-  cartella, o rinominare una cartella, scarica e ricarica tutto.
+- Lo spostamento lato server è solo una rinomina, di un file o di una cartella, nella stessa cartella.
+  Spostarli in un'altra cartella scarica e ricarica tutto.
 - Con `mount` e `serve` `--dir-cache-time` deve restare sotto le 24 ore, perché i link di download scadono.
 
 ## Manutenzione

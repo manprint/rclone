@@ -439,3 +439,23 @@ Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I
 `webui` e `cmd/serve/webdav` passano sul ramo e il footprint rispetto a `v1.76.1` è a posto; la suite di
 integrazione di `gofilefree` su un account gratuito vero è passata su `main`. La base upstream resta
 `v1.76.1`.
+
+## 28. Release `v1.76.1-webui.4`
+
+Asset da superdufs `1f195f2` (1.8.3): video, audio e playlist riprendono dopo un guasto di rete con lo stesso
+codice, la playlist riparte da dov'era dopo un ricaricamento, "New file" non svuota un file che esiste già e
+l'editor non può salvare vuoto un file che non è riuscito a leggere e mantiene i fine riga Windows.
+
+La pagina nuova salva e riprende le posizioni solo se `playback_resume_enabled` è vero anche nei dati delle
+pagine `?view` ed `?edit`, che il fork non mandava: senza, la ripresa si sarebbe spenta senza errori e
+`TestAPISurface` non se ne accorge. Il confronto dei campi è ora tra i passi di
+[sviluppo.md](sviluppo.md#con-superdufs).
+
+Provato in Chrome e Firefox con il binario del fork: ripresa (anche da un link pubblico), playlist, audio,
+nuovo file, editor, link pubblici e riconnessione dopo l'arresto del server. Resta un limite di superdufs, che
+c'era già: in Firefox, se la rete cade durante un `.webm`, il browser dichiara finito il video e il player non
+si riconnette; con `.mp4` funziona.
+
+Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui` e di
+`cmd/serve/webdav` passano sul ramo e il footprint rispetto a `v1.76.1` è a posto. La base upstream resta
+`v1.76.1`.

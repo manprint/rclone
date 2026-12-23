@@ -143,6 +143,7 @@ func (u *UI) serveEdit(w http.ResponseWriter, r *http.Request) bool {
 		Auth:                             u.cfg.UsingAuth(),
 		User:                             user,
 		Editable:                         u.editable(file),
+		PlaybackResumeEnabled:            u.resume != nil,
 		ResilientPlayerMaxRetry:          u.opt.PlayerMaxRetry,
 		ResilientPlayerReconnectInterval: u.opt.PlayerReconnectInterval,
 	}

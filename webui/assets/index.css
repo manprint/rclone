@@ -1111,12 +1111,13 @@ body.view-mode .editor {
   height: auto;
 }
 
-/* Fit only the wrapper fullscreen started by SuperDUFS. Native fullscreen on
-   the video element intentionally retains the browser's original rendering. */
-.video-wrapper.custom-fit-fullscreen:-webkit-full-screen #resilientVideo,
-.video-wrapper.custom-fit-fullscreen:fullscreen #resilientVideo,
-.playlist-wrapper.custom-fit-fullscreen:-webkit-full-screen #playlistVideo,
-.playlist-wrapper.custom-fit-fullscreen:fullscreen #playlistVideo {
+/* `custom-fit-fullscreen` is on a wrapper for as long as it is the fullscreen
+   element. A class and not `:fullscreen` next to its -webkit- twin, because a
+   browser which does not know one of the two drops the whole rule: Firefox had
+   none of these. Native fullscreen on the video element intentionally retains
+   the browser's original rendering. */
+.video-wrapper.custom-fit-fullscreen #resilientVideo,
+.playlist-wrapper.custom-fit-fullscreen #playlistVideo {
   width: 100%;
   height: 100%;
   max-width: none;
@@ -1124,6 +1125,32 @@ body.view-mode .editor {
   object-view-box: var(--video-view-box, none);
   object-fit: contain;
   object-position: center center;
+}
+
+/* A player or an embedded document takes the page exactly, whatever the height
+   of the header. `dvh` leaves out the toolbars of a mobile browser. */
+body.fill-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+}
+
+body.fill-page .app-main,
+body.fill-page #editor-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+body.fill-page .video-wrapper,
+body.fill-page .playlist-wrapper,
+body.fill-page .media-iframe {
+  flex: 1;
+  min-height: 0;
+  height: auto;
 }
 
 /* Audio container */
@@ -1159,32 +1186,21 @@ body.view-mode .editor {
   font-size: 0.7rem;
   font-weight: bold;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
-  white-space: nowrap;
+  width: max-content;
+  max-width: 95vw;
+  text-align: center;
+  pointer-events: none;
 }
 
-/* Resume position toast (absolute within video-container) */
-.resume-toast {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  background: rgba(0, 123, 255, 0.9);
-  color: #fff;
-  padding: var(--sp-3) var(--sp-5);
-  border-radius: var(--r-md);
-  font-weight: bold;
-  z-index: var(--z-toast);
-  pointer-events: none;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+/* Below the toolbars laid over the video */
+.custom-fit-fullscreen .video-message {
+  top: 88px;
 }
 
 @media (max-width: 767px) {
   .video-message {
     font-size: 0.65rem;
     padding: var(--sp-1) var(--sp-2);
-    top: 6px;
-    white-space: nowrap;
-    max-width: 95vw;
   }
 }
 
@@ -1331,8 +1347,7 @@ body.view-mode .editor {
 }
 
 /* Fullscreen mode: wrapper fills screen */
-.video-wrapper:-webkit-full-screen,
-.video-wrapper:fullscreen {
+.video-wrapper.custom-fit-fullscreen {
   height: 100%;
   background: #000;
 }
@@ -1341,8 +1356,7 @@ body.view-mode .editor {
    fills 100% of the space regardless of toolbar visibility. The seek bar
    stacks under the boost bar and keeps a lighter scrim so the two strips
    read as one control surface. */
-.video-wrapper:-webkit-full-screen .video-toolbar,
-.video-wrapper:fullscreen .video-toolbar {
+.video-wrapper.custom-fit-fullscreen .video-toolbar {
   position: absolute;
   top: 0;
   left: 0;
@@ -1352,53 +1366,43 @@ body.view-mode .editor {
   background: linear-gradient(to bottom, rgba(0,0,0,0.65) 0%, transparent 100%);
 }
 
-.video-wrapper:-webkit-full-screen .video-toolbar-seek,
-.video-wrapper:fullscreen .video-toolbar-seek {
+.video-wrapper.custom-fit-fullscreen .video-toolbar-seek {
   top: 40px;
   background: linear-gradient(to bottom, rgba(0,0,0,0.4) 0%, transparent 100%);
 }
 
-.video-wrapper:-webkit-full-screen .boost-btn,
-.video-wrapper:-webkit-full-screen .seek-btn,
-.video-wrapper:fullscreen .boost-btn,
-.video-wrapper:fullscreen .seek-btn {
+.video-wrapper.custom-fit-fullscreen .boost-btn,
+.video-wrapper.custom-fit-fullscreen .seek-btn {
   background: rgba(255,255,255,0.1);
   border-color: rgba(255,255,255,0.25);
   color: #fff;
 }
 
-.video-wrapper:-webkit-full-screen .boost-btn.active,
-.video-wrapper:fullscreen .boost-btn.active {
+.video-wrapper.custom-fit-fullscreen .boost-btn.active {
   background: var(--c-accent);
   border-color: var(--c-accent);
 }
 
-.video-wrapper:-webkit-full-screen .boost-btn:hover,
-.video-wrapper:-webkit-full-screen .seek-btn:hover,
-.video-wrapper:fullscreen .boost-btn:hover,
-.video-wrapper:fullscreen .seek-btn:hover {
+.video-wrapper.custom-fit-fullscreen .boost-btn:hover,
+.video-wrapper.custom-fit-fullscreen .seek-btn:hover {
   background: rgba(255,255,255,0.2);
 }
 
-.video-wrapper:-webkit-full-screen .fullscreen-btn,
-.video-wrapper:fullscreen .fullscreen-btn {
+.video-wrapper.custom-fit-fullscreen .fullscreen-btn {
   background: rgba(255,255,255,0.1);
   border-color: rgba(255,255,255,0.25);
   color: #fff;
 }
 
-.video-wrapper:-webkit-full-screen .fullscreen-btn:hover,
-.video-wrapper:fullscreen .fullscreen-btn:hover {
+.video-wrapper.custom-fit-fullscreen .fullscreen-btn:hover {
   background: rgba(255,255,255,0.2);
 }
 
-.video-wrapper:-webkit-full-screen .video-toolbar-label,
-.video-wrapper:fullscreen .video-toolbar-label {
+.video-wrapper.custom-fit-fullscreen .video-toolbar-label {
   color: rgba(255,255,255,0.7);
 }
 
-.video-wrapper:-webkit-full-screen .video-container,
-.video-wrapper:fullscreen .video-container {
+.video-wrapper.custom-fit-fullscreen .video-container {
   height: 100%;
 }
 
@@ -1639,14 +1643,12 @@ body.view-mode .editor {
 }
 
 /* In fullscreen: toolbar+panel auto-hide */
-.playlist-wrapper:-webkit-full-screen,
-.playlist-wrapper:fullscreen {
+.playlist-wrapper.custom-fit-fullscreen {
   height: 100%;
   background: #000;
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-toolbar,
-.playlist-wrapper:fullscreen .playlist-toolbar {
+.playlist-wrapper.custom-fit-fullscreen .playlist-toolbar {
   position: absolute;
   top: 0;
   left: 0;
@@ -1656,13 +1658,11 @@ body.view-mode .editor {
   background: linear-gradient(to bottom, rgba(0,0,0,0.65) 0%, transparent 100%);
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-body,
-.playlist-wrapper:fullscreen .playlist-body {
+.playlist-wrapper.custom-fit-fullscreen .playlist-body {
   height: 100%;
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-panel,
-.playlist-wrapper:fullscreen .playlist-panel {
+.playlist-wrapper.custom-fit-fullscreen .playlist-panel {
   position: absolute;
   top: 0;
   right: 0;
@@ -1672,85 +1672,70 @@ body.view-mode .editor {
   background: rgba(0,0,0,0.85);
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-panel-header,
-.playlist-wrapper:fullscreen .playlist-panel-header {
+.playlist-wrapper.custom-fit-fullscreen .playlist-panel-header {
   border-bottom-color: rgba(255,255,255,0.15);
   color: rgba(255,255,255,0.7);
 }
 
-.playlist-wrapper:-webkit-full-screen .pl-file,
-.playlist-wrapper:fullscreen .pl-file {
+.playlist-wrapper.custom-fit-fullscreen .pl-file {
   color: rgba(255,255,255,0.85);
   border-bottom-color: rgba(255,255,255,0.08);
 }
-.playlist-wrapper:-webkit-full-screen .pl-file:hover,
-.playlist-wrapper:fullscreen .pl-file:hover {
+.playlist-wrapper.custom-fit-fullscreen .pl-file:hover {
   background: rgba(255,255,255,0.1);
 }
-.playlist-wrapper:-webkit-full-screen .pl-file.active,
-.playlist-wrapper:fullscreen .pl-file.active {
+.playlist-wrapper.custom-fit-fullscreen .pl-file.active {
   background: rgba(255,255,255,0.15);
   color: var(--c-link);
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-nav-btn,
-.playlist-wrapper:fullscreen .playlist-nav-btn {
+.playlist-wrapper.custom-fit-fullscreen .playlist-nav-btn {
   background: rgba(255,255,255,0.1);
   border-color: rgba(255,255,255,0.25);
   color: #fff;
 }
-.playlist-wrapper:-webkit-full-screen .playlist-nav-btn:hover,
-.playlist-wrapper:fullscreen .playlist-nav-btn:hover {
+.playlist-wrapper.custom-fit-fullscreen .playlist-nav-btn:hover {
   background: rgba(255,255,255,0.2);
 }
 
-.playlist-wrapper:-webkit-full-screen .fullscreen-btn,
-.playlist-wrapper:fullscreen .fullscreen-btn {
+.playlist-wrapper.custom-fit-fullscreen .fullscreen-btn {
   background: rgba(255,255,255,0.1);
   border-color: rgba(255,255,255,0.25);
   color: #fff;
 }
-.playlist-wrapper:-webkit-full-screen .fullscreen-btn:hover,
-.playlist-wrapper:fullscreen .fullscreen-btn:hover {
+.playlist-wrapper.custom-fit-fullscreen .fullscreen-btn:hover {
   background: rgba(255,255,255,0.2);
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-mode-btn,
-.playlist-wrapper:fullscreen .playlist-mode-btn {
+.playlist-wrapper.custom-fit-fullscreen .playlist-mode-btn {
   background: rgba(255,255,255,0.1);
   border-color: rgba(255,255,255,0.25);
   color: rgba(255,255,255,0.8);
 }
-.playlist-wrapper:-webkit-full-screen .playlist-mode-btn.active,
-.playlist-wrapper:fullscreen .playlist-mode-btn.active {
+.playlist-wrapper.custom-fit-fullscreen .playlist-mode-btn.active {
   background: var(--c-accent);
   border-color: var(--c-accent);
   color: #fff;
 }
 
-.playlist-wrapper:-webkit-full-screen .playlist-track-info,
-.playlist-wrapper:fullscreen .playlist-track-info {
+.playlist-wrapper.custom-fit-fullscreen .playlist-track-info {
   color: rgba(255,255,255,0.9);
 }
 
-.playlist-wrapper:-webkit-full-screen .video-toolbar-label,
-.playlist-wrapper:fullscreen .video-toolbar-label {
+.playlist-wrapper.custom-fit-fullscreen .video-toolbar-label {
   color: rgba(255,255,255,0.6);
 }
 
-.playlist-wrapper:-webkit-full-screen .boost-btn,
-.playlist-wrapper:fullscreen .boost-btn {
+.playlist-wrapper.custom-fit-fullscreen .boost-btn {
   background: rgba(255,255,255,0.1);
   border-color: rgba(255,255,255,0.25);
   color: #fff;
 }
-.playlist-wrapper:-webkit-full-screen .boost-btn.active,
-.playlist-wrapper:fullscreen .boost-btn.active {
+.playlist-wrapper.custom-fit-fullscreen .boost-btn.active {
   background: var(--c-accent);
   border-color: var(--c-accent);
 }
-.playlist-wrapper:-webkit-full-screen .boost-btn:hover,
-.playlist-wrapper:fullscreen .boost-btn:hover {
+.playlist-wrapper.custom-fit-fullscreen .boost-btn:hover {
   background: rgba(255,255,255,0.2);
 }
 

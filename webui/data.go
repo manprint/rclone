@@ -59,6 +59,7 @@ type EditData struct {
 	Auth                             bool    `json:"auth"`
 	User                             *string `json:"user"`
 	Editable                         bool    `json:"editable"`
+	PlaybackResumeEnabled            bool    `json:"playback_resume_enabled"` // the player saves and restores positions only if set
 	ResilientPlayerMaxRetry          int     `json:"resilient_player_max_retry"`
 	ResilientPlayerReconnectInterval int     `json:"resilient_player_reconnect_interval"`
 }

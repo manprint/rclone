@@ -223,6 +223,7 @@ func (u *UI) servePublicFile(w http.ResponseWriter, r *http.Request, VFS *vfs.VF
 			Kind:                             kindView,
 			URIPrefix:                        uriPrefix,
 			Editable:                         u.editable(file),
+			PlaybackResumeEnabled:            u.resume != nil,
 			ResilientPlayerMaxRetry:          u.opt.PlayerMaxRetry,
 			ResilientPlayerReconnectInterval: u.opt.PlayerReconnectInterval,
 		}

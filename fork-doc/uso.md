@@ -237,7 +237,8 @@ Con `--read-only` tutte le scritture sono rifiutate comunque.
 Con `--webui-resume` il player dell'interfaccia ricorda fino a dove è arrivata la riproduzione di un file
 multimediale e riparte da lì alla visita successiva; l'elenco della cartella riporta la posizione
 (`resume_position`, in secondi interi) accanto ai file che ne hanno una. Per default è spenta: senza il
-flag le richieste di ripresa ricevono `404` e `playback_resume_enabled` è falso.
+flag le richieste di ripresa ricevono `404` e `playback_resume_enabled` è falso, sia nei dati dell'elenco sia
+in quelli delle pagine `?view` ed `?edit`: il player chiede e salva posizioni solo se è vero.
 
 | Flag | Default | Effetto |
 |------|---------|---------|
@@ -443,7 +444,8 @@ chiede conferma e riceve un `304`).
 
 Se un video è fermo perché aspetta dati, il player mostra `Buffering…` e lascia al browser il tempo di
 ripartire. Senza un errore di rete, avvia il recupero dopo circa 30 s senza crescita del buffer utilizzabile,
-o dopo circa 45 s complessivi anche se il buffer cresce. Un errore di rete esplicito non aspetta queste soglie.
+o dopo circa 45 s complessivi anche se il buffer cresce. All'inizio di un file, o dopo uno spostamento, bastano
+12 s senza ricevere nulla. Un errore di rete esplicito non aspetta queste soglie.
 
 Se invece il download si blocca mentre il video riproduce ancora il buffer (il browser chiede dati, per 6 s
 non arriva nulla e davanti restano meno di 20 s), il player non aspetta che il buffer finisca: chiede al
@@ -462,8 +464,12 @@ Quando il flusso si interrompe il player riprende da solo dal punto in cui era:
   il primo tentativo non è bastato;
 - si accorge anche di una riproduzione ferma senza errore: dopo un guasto di rete Firefox finisce il
   buffer e resta fermo dichiarandosi in riproduzione;
+- un errore di decodifica viene riprovato una volta prima di dichiarare il file non riproducibile; la
+  playlist salta solo i file non riproducibili, non quelli che un server irraggiungibile non ha mandato;
+- se l'utente mette in pausa o si sposta durante la riconnessione, il player ne tiene conto;
 - i tentativi sono distanziati di `--webui-player-reconnect-interval` secondi, al massimo
-  `--webui-player-max-retry` (`-1` senza limite, `0` nessuna riconnessione).
+  `--webui-player-max-retry` (`-1` senza limite, `0` nessuna riconnessione). Finiti i tentativi, premere
+  play ricomincia.
 
 ### Cache VFS per lo streaming
 

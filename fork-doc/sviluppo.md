@@ -209,6 +209,11 @@ usa una parte di protocollo che il server non conosce. Per ogni nome nuovo:
 3. per un nome sparito, toglilo dall'insieme atteso e, se non serve più, dal server;
 4. rilancia `go test ./webui/`.
 
+Il test non vede i campi dei dati incorporati nella pagina. Vanno confrontati a mano `IndexData` ed `EditData`
+di `src/server.rs` in superdufs (`git diff <commit di SOURCE> HEAD -- src/server.rs`) con quelli di
+`webui/data.go`: un campo che manca vale "spento", e la funzione sparisce senza errori. Per esempio
+`playback_resume_enabled` in `EditData`, senza il quale il player non salva né riprende le posizioni.
+
 Non si pubblica un aggiornamento degli asset finché il test non passa: significherebbe offrire pulsanti che
 il server non sa servire.
 

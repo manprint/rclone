@@ -1419,6 +1419,10 @@ func TestWebUIResumeEndpoints(t *testing.T) {
 		_, body = doRequest(t, "GET", url, browserHeaders)
 		assert.True(t, pageData(t, body).PlaybackResumeEnabled)
 
+		// The player asks for positions only if its page says so
+		_, body = doRequest(t, "GET", url+"v.mp4?view", nil)
+		assert.True(t, editData(t, body).PlaybackResumeEnabled)
+
 		// Positions are for a path: another file is not affected
 		resp, _ = doRequest(t, "GET", url+"sub/b.mkv?resume-get", nil)
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
@@ -1522,6 +1526,8 @@ func TestWebUIResumeEndpoints(t *testing.T) {
 		data := jsonData(t, body)
 		assert.False(t, data.PlaybackResumeEnabled)
 		assert.Equal(t, map[string]*int64{"sub": nil, "v.mp4": nil, "x.txt": nil}, positions(t, body), "no positions are read")
+		_, body = doRequest(t, "GET", url+"v.mp4?view", nil)
+		assert.False(t, editData(t, body).PlaybackResumeEnabled)
 	})
 
 	t.Run("UIDisabled", func(t *testing.T) {
@@ -2437,6 +2443,7 @@ func TestPublinkBoundaries(t *testing.T) {
 		assert.Equal(t, "View", data.Kind)
 		assert.Equal(t, "/a.txt", data.Href)
 		assert.Equal(t, "/@public/"+pubTok+"/pub/", data.URIPrefix)
+		assert.True(t, data.PlaybackResumeEnabled, "the resume API answers public links too")
 		assert.False(t, data.AllowUpload)
 		assert.False(t, data.AllowDelete)
 		assert.False(t, data.Auth)

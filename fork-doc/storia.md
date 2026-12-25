@@ -459,3 +459,24 @@ si riconnette; con `.mp4` funziona.
 Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui` e di
 `cmd/serve/webdav` passano sul ramo e il footprint rispetto a `v1.76.1` è a posto. La base upstream resta
 `v1.76.1`.
+
+## 29. Release `v1.76.1-webui.5`
+
+Asset da superdufs `14481dc` (1.9.0): le cartelle grandi si disegnano subito, "Seleziona tutto" è rapido con
+migliaia di file, la colonna Resume si aggiorna mentre un video va in un'altra scheda (anche nei risultati di
+una ricerca), una posizione che il player non è riuscito a chiedere è richiesta di nuovo invece di essere
+sostituita dall'inizio del file, e il player audio singolo salva e riprende la sua.
+
+La pagina nuova non salva nulla finché il server risponde `5xx` a `?resume-get`, e il fork rispondeva `500` a
+una posizione illeggibile: con i soli asset quel file non avrebbe più salvato. Ora una posizione illeggibile
+conta come assente. I parametri di query e i metodi non sono cambiati, quindi `TestAPISurface` non lo segnala.
+
+Due modifiche solo del fork: le posizioni seguono i file con `MOVE` e `DELETE` di qualunque client
+(`followResume`), e `?json`, link pubblici e asset sono compressi con gzip come le altre pagine.
+
+Provato in Chrome con il binario del fork: cartella con 2400 voci, colonna Resume durante la riproduzione,
+rinomina e ripresa dal nuovo nome, posizione illeggibile, ricerca.
+
+Il commit viene da `main` con `git cherry-pick -x`, applicato senza conflitti. I test di `webui`,
+`cmd/serve/webdav` (anche con la UI spenta) e `lib/http` passano sul ramo, con lo smoke test, e il footprint
+rispetto a `v1.76.1` è a posto. La base upstream resta `v1.76.1`.

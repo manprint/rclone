@@ -128,6 +128,11 @@ Le pagine HTML escono con `Cache-Control: no-cache`, `X-Content-Type-Options: no
 `index.css`, `favicon.ico`, `overlay.js`) sono serviti sotto `/<baseurl>/__webui_<hash>__/` senza
 autenticazione, con cache immutabile: l'hash cambia a ogni modifica degli asset.
 
+Pagine, `?json` e asset escono compressi con gzip se il client lo accetta, anche dai link pubblici, che
+rispondono prima della compressione del server. Sotto i 2048 byte restano com'erano.
+
+Delle cartelle grandi la pagina disegna subito le prime 200 righe e poi le altre.
+
 I file sono serviti con `Cache-Control: no-cache`, anche dai link pubblici e dai link con token: il browser
 chiede conferma al server prima di usare la copia che ha, e la conferma è un `304` senza corpo se il file non
 è cambiato. Senza, il browser decide da solo per quanto tempo la copia vale, in base all'età del file, e
@@ -252,15 +257,27 @@ Le posizioni stanno solo sul disco locale del server, in file JSON (uno per file
 ripresa disattivata.
 
 La posizione è per remote e percorso del file ed è condivisa da tutti gli utenti dello stesso remote: se
-due utenti guardano lo stesso video, l'ultimo salvataggio vince. Rinominare o spostare un file ne perde la
-posizione. La chiave dipende dal remote servito, quindi due server con remote diversi non si mescolano
-anche se usano la stessa cartella.
+due utenti guardano lo stesso video, l'ultimo salvataggio vince. La chiave dipende dal remote servito, quindi
+due server con remote diversi non si mescolano anche se usano la stessa cartella.
+
+La posizione segue il file quando il file, o una cartella che lo contiene, è rinominato o spostato attraverso
+il server, da un browser o da un client WebDAV, ed è cancellata con lui: un file nuovo con lo stesso nome
+riparte dall'inizio. Un file senza posizione spostato sopra un altro lascia quella che c'era, come fa un
+upload. Le modifiche fatte sul remote per altre vie non si vedono: la posizione resta fino a
+`--webui-resume-retention`.
+
+Nell'elenco la colonna Resume si aggiorna da sola mentre un video è riprodotto in un'altra scheda dello stesso
+browser. Quello che si guarda da un altro dispositivo compare quando si torna sulla scheda, che richiede
+l'elenco (o la ricerca) al più ogni 30 secondi. Se la risposta impiega più di un secondo, la richiesta
+successiva aspetta 30 volte tanto: 5 minuti dopo una ricerca durata 10 secondi.
 
 Sono interessati i file con estensione (senza distinzione di maiuscole) `mp4`, `mov`, `avi`, `wmv`, `flv`,
 `webm`, `mkv`, `mp3`, `ogg`, `wav`, `m4a`. L'interfaccia usa tre richieste `GET` (valide anche come `HEAD`)
 su qualunque percorso:
 
-- `?resume-get`: `200` con `{"position", "duration", "timestamp", "file_path"}`, `404` se non c'è una posizione.
+- `?resume-get`: `200` con `{"position", "duration", "timestamp", "file_path"}`, `404` se non c'è una posizione
+  o se il suo file è illeggibile. Con un errore `5xx` il player riprova ogni 3 secondi e fino alla risposta
+  non salva nulla, per non sostituire la posizione con l'inizio del file.
 - `?resume-save=<secondi>[&duration=<secondi>]`: `204`; `400` se la posizione non è un numero finito `>= 0`;
   `404` se il percorso non è un file multimediale esistente.
 - `?resume-clear`: `204`, anche se non c'era una posizione.
@@ -648,7 +665,7 @@ letto (rclone/rclone#9979) è in upstream e il fork non la porta più come backp
   sopra la cartella condivisa (compresa la radice) puntano a URL che il token non copre e rispondono `404`;
   nella pagina `?view` di un file portano alle pagine autenticate del server, che chiedono le credenziali.
 - **Posizioni di ripresa.** Sono per remote e percorso e condivise da tutti gli utenti dello stesso remote;
-  rinominare o spostare un file ne perde la posizione.
+  un file rinominato o spostato senza passare dal server perde la sua.
   Su Windows due processi rclone che usano la stessa `--webui-resume-dir` possono veder fallire, di rado,
   un salvataggio o una lettura (file in uso dall'altro processo): conviene una cartella per processo.
 - **Zip.** Un errore dopo l'inizio dello scarico lascia un archivio incompleto (senza elenco finale) e si

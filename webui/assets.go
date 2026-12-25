@@ -1,12 +1,14 @@
 package webui
 
 import (
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 //go:embed assets/index.html assets/index.js assets/index.css assets/favicon.ico overlay/overlay.js
@@ -16,6 +18,7 @@ var assetFS embed.FS
 type asset struct {
 	contentType string
 	data        []byte
+	gzipped     func() []byte // data compressed, on the first call, or nil if that isn't worth it
 	etag        string
 }
 
@@ -60,6 +63,7 @@ func init() {
 		return &asset{
 			contentType: contentType,
 			data:        files[name],
+			gzipped:     sync.OnceValue(func() []byte { return gzipData(files[name], gzip.BestCompression) }),
 			etag:        `"` + hex.EncodeToString(sum[:])[:16] + `"`,
 		}
 	}
@@ -90,18 +94,29 @@ func serveAsset(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	header := w.Header()
-	header.Set("ETag", a.etag)
+	data, etag, encoding := a.data, a.etag, ""
+	header.Add("Vary", "Accept-Encoding")
+	if acceptsGzip(r) {
+		if z := a.gzipped(); z != nil {
+			// The same content in other bytes
+			data, etag, encoding = z, "W/"+etag, "gzip"
+		}
+	}
+	header.Set("ETag", etag)
 	header.Set("Cache-Control", "public, max-age=31536000, immutable")
 	header.Set("X-Content-Type-Options", "nosniff")
 	if etagMatches(r.Header.Get("If-None-Match"), a.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	if encoding != "" {
+		header.Set("Content-Encoding", encoding)
+	}
 	header.Set("Content-Type", a.contentType)
-	header.Set("Content-Length", strconv.Itoa(len(a.data)))
+	header.Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(a.data)
+		_, _ = w.Write(data)
 	}
 }
 

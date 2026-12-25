@@ -61,7 +61,7 @@ func TestResumeStoreRoundTrip(t *testing.T) {
 	t.Run("Corrupt", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, key), []byte("{"), 0600))
 		_, err := s.load(key)
-		require.Error(t, err)
+		assert.ErrorIs(t, err, errCorruptRecord)
 		assert.NotErrorIs(t, err, os.ErrNotExist)
 	})
 
@@ -93,6 +93,62 @@ func TestResumeKeyDistinct(t *testing.T) {
 	assert.NotEqual(t, a, resumeKey("local:/a", "w.mp4"))
 	assert.NotEqual(t, a, resumeKey("local:/a", "d/v.mp4"))
 	assert.Regexp(t, `^[0-9a-f]{64}\.json$`, a)
+}
+
+// TestResumeFollow checks the records go with the files moved and deleted,
+// and the others stay
+func TestResumeFollow(t *testing.T) {
+	const remote, other = "local:/a", "local:/b"
+	dir := t.TempDir()
+	s, err := newResumeStore(dir, time.Hour)
+	require.NoError(t, err)
+	save := func(config, name string, position float64) {
+		t.Helper()
+		require.NoError(t, s.save(resumeKey(config, name), &resumeRecord{Position: position, Timestamp: 1700000000, FilePath: "/" + name}))
+	}
+	// check checks the records of the remote are those in want, by name
+	check := func(config string, want map[string]float64) {
+		t.Helper()
+		records, err := s.below(config, "")
+		require.NoError(t, err)
+		got := map[string]float64{}
+		for key, rec := range records {
+			got[rec.FilePath[1:]] = rec.Position
+			assert.Equal(t, resumeKey(config, rec.FilePath[1:]), key)
+			assert.Equal(t, int64(1700000000), rec.Timestamp, "still the time of the save")
+		}
+		assert.Equal(t, want, got)
+	}
+
+	save(remote, "v.mp4", 1)
+	save(remote, "d/a.mp4", 2)
+	save(remote, "d/sub/b.mp4", 3)
+	save(remote, "d2/c.mp4", 4)
+	save(remote, "e/a.mp4", 5)
+	save(remote, "e/old.mp4", 6)
+	save(other, "v.mp4", 7)
+	save(other, "d/a.mp4", 8)
+	corrupt := resumeKey(remote, "d/corrupt.mp4")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, corrupt), []byte("{"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.json"), []byte(`{"file_path":"/d/x.mp4"}`), 0600))
+
+	require.NoError(t, s.follow(remote, "v.mp4", "d/w.mp4", false))
+	require.NoError(t, s.follow(remote, "none.mp4", "d2/c.mp4", false), "a file without a record")
+	require.NoError(t, s.follow(remote, "d2/c.mp4", "d2/c.mp4", false), "onto itself")
+	check(remote, map[string]float64{"d/w.mp4": 1, "d/a.mp4": 2, "d/sub/b.mp4": 3, "d2/c.mp4": 4, "e/a.mp4": 5, "e/old.mp4": 6})
+
+	require.NoError(t, s.follow(remote, "d", "e", true))
+	check(remote, map[string]float64{"e/w.mp4": 1, "e/a.mp4": 2, "e/sub/b.mp4": 3, "d2/c.mp4": 4})
+
+	require.NoError(t, s.forget(remote, "e/w.mp4", false))
+	require.NoError(t, s.forget(remote, "e/w.mp4", false), "none left")
+	check(remote, map[string]float64{"e/a.mp4": 2, "e/sub/b.mp4": 3, "d2/c.mp4": 4})
+	require.NoError(t, s.forget(remote, "e", true))
+	check(remote, map[string]float64{"d2/c.mp4": 4})
+
+	check(other, map[string]float64{"v.mp4": 7, "d/a.mp4": 8})
+	assert.FileExists(t, filepath.Join(dir, corrupt))
+	assert.FileExists(t, filepath.Join(dir, "notes.json"))
 }
 
 // TestResumeCleanup checks old records are removed and recent ones kept

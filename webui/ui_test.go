@@ -82,6 +82,20 @@ func TestAssetsServed(t *testing.T) {
 		assert.Equal(t, http.StatusNotModified, rec.Code)
 		assert.Empty(t, rec.Body.Bytes())
 
+		rec = do(h, "GET", prefix+"index.js", "Accept-Encoding", "gzip")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+		assert.Equal(t, "Accept-Encoding", rec.Header().Get("Vary"))
+		assert.Equal(t, "W/"+etag, rec.Header().Get("ETag"), "other bytes than those of the strong one")
+		assert.Less(t, rec.Body.Len(), len(servedAssets["index.js"].data)/2)
+
+		for _, known := range []string{etag, "W/" + etag} {
+			rec = do(h, "GET", prefix+"index.js", "Accept-Encoding", "gzip", "If-None-Match", known)
+			assert.Equal(t, http.StatusNotModified, rec.Code)
+			assert.Empty(t, rec.Header().Get("Content-Encoding"))
+			assert.Empty(t, rec.Body.Bytes())
+		}
+
 		rec = do(h, "HEAD", prefix+"index.css")
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Equal(t, "text/css; charset=utf-8", rec.Header().Get("Content-Type"))

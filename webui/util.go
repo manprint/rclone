@@ -1,11 +1,14 @@
 package webui
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/rclone/rclone/fs"
@@ -79,6 +82,45 @@ func (u *UI) destRemote(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return remoteFromPath(p), true
+}
+
+// minGzipSize is the size below which replies aren't worth compressing
+const minGzipSize = 2048
+
+// acceptsGzip reports whether the client takes replies compressed with gzip
+func acceptsGzip(r *http.Request) bool {
+	accept := strings.Join(r.Header.Values("Accept-Encoding"), ",")
+	for encoding := range strings.SplitSeq(accept, ",") {
+		name, params, _ := strings.Cut(encoding, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		// A quality of 0 refuses it
+		_, value, _ := strings.Cut(params, "=")
+		q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		return err != nil || q > 0
+	}
+	return false
+}
+
+// gzipData returns data compressed with gzip at the level, or nil if that
+// isn't worth it
+func gzipData(data []byte, level int) []byte {
+	if len(data) < minGzipSize {
+		return nil
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		return nil
+	}
+	// Writing to a bytes.Buffer can't fail
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	if buf.Len() >= len(data) {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 // httpError replies with the status and message as plain text

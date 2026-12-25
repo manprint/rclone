@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -187,6 +188,9 @@ func (u *UI) serveListing(w http.ResponseWriter, r *http.Request) bool {
 
 // writeData replies to a GET or HEAD request with data, as JSON if asJSON
 // is set and otherwise as the page with the data embedded in it
+//
+// The reply is compressed here, as the server doesn't compress JSON nor
+// what is served before authentication.
 func (u *UI) writeData(w http.ResponseWriter, r *http.Request, remote string, data any, asJSON bool) {
 	body, err := json.Marshal(data)
 	if err != nil {
@@ -204,6 +208,13 @@ func (u *UI) writeData(w http.ResponseWriter, r *http.Request, remote string, da
 		header.Set("Content-Type", "text/html; charset=utf-8")
 		page := strings.ReplaceAll(u.rawTpl, "__ASSETS_PREFIX__", u.baseSlash()+assetsPrefix)
 		body = []byte(strings.Replace(page, "__INDEX_DATA__", base64.StdEncoding.EncodeToString(body), 1))
+	}
+	header.Add("Vary", "Accept-Encoding")
+	if acceptsGzip(r) {
+		if z := gzipData(body, gzip.BestSpeed); z != nil {
+			body = z
+			header.Set("Content-Encoding", "gzip")
+		}
 	}
 	header.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)

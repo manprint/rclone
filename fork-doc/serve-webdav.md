@@ -173,7 +173,8 @@ accumulato.
 ### Gzip e zip
 
 Il server comprime con gzip le risposte `text/*` e XML (PROPFIND compresi) se il client manda
-`Accept-Encoding: gzip`. Il client `webdav` di rclone lo manda sempre.
+`Accept-Encoding: gzip`. Il client `webdav` di rclone lo manda sempre. L'interfaccia web comprime da sé le
+proprie pagine, `?json` e gli asset.
 
 | GET di un log da 68.048.985 byte (`text/plain`) | Byte trasferiti | CPU del server |
 |---|---|---|

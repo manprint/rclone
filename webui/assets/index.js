@@ -37,6 +37,9 @@ const MAX_SUBPATHS_COUNT    = 1000;
 const MAX_MULTI_ZIP_SELECTION = 200;
 const MAX_MULTI_ZIP_PAYLOAD   = 8192;
 const PLAYLIST_KEY            = "sdufs_playlist";
+const RESUME_NEWS_KEY         = "sdufs_resume";
+const FIRST_ROWS              = 200;
+const MORE_ROWS               = 1000;
 
 const CHECK_ICON_SUCCESS = `<svg width="16" height="16" viewBox="0 0 16 16"><path d="M13.854 3.646a.5.5 0 0 1 0 .708l-7 7a.5.5 0 0 1-.708 0l-3.5-3.5a.5.5 0 1 1 .708-.708L6.5 10.293l6.646-6.647a.5.5 0 0 1 .708 0z"/></svg>`;
 
@@ -449,10 +452,10 @@ function renderPathsTableHead() {
 function renderPathsTableBody() {
   if (AppState.data.paths && AppState.data.paths.length > 0) {
     show(UI.pathsTable);
-    // Genera tutto l'HTML in un'unica stringa e inserisce con un solo insertAdjacentHTML
-    // per evitare un reflow/repaint per ogni riga (ottimizzazione per directory con molti file)
-    const html = AppState.data.paths.map((file, i) => buildPathHTML(file, i)).join("");
-    UI.pathsTbody.insertAdjacentHTML("beforeend", html);
+    // The rows on screen first: a folder with 10,000 files takes seconds to lay
+    // out. Not when going back or reloading, where the browser needs the whole
+    // height of the page to scroll to where it was.
+    renderRowsFrom(0, isFreshVisit() ? FIRST_ROWS : AppState.data.paths.length);
   } else {
     const note = AppState.params.q
       ? "No results"
@@ -462,6 +465,38 @@ function renderPathsTableBody() {
     UI.emptyFolder.textContent = note;
     show(UI.emptyFolder);
   }
+}
+
+/** Whether the page was opened by a link or an address, not by back or reload. */
+function isFreshVisit() {
+  return !window.location.hash && navigationType() === "navigate";
+}
+
+/** @returns {string} "navigate", "reload" or "back_forward" */
+function navigationType() {
+  return window.performance?.getEntriesByType?.("navigation")[0]?.type ?? "navigate";
+}
+
+/**
+ * Adds `count` rows starting at `start`, and the others after the browser had
+ * the time to show these. A row not there yet is only missing on screen: what
+ * is selected, renamed or removed is in `AppState`, and rows are built from it.
+ * @param {number} start
+ * @param {number} count
+ */
+function renderRowsFrom(start, count) {
+  const { paths } = AppState.data;
+  const end = Math.min(start + count, paths.length);
+  let html = "";
+  for (let i = start; i < end; i++) {
+    if (paths[i]) html += buildPathHTML(paths[i], i);
+  }
+  UI.pathsTbody.insertAdjacentHTML("beforeend", html);
+  if (end === paths.length) return;
+  const next = () => renderRowsFrom(end, MORE_ROWS);
+  // No frames are drawn in a tab in the background.
+  if (document.hidden) setTimeout(next);
+  else requestAnimationFrame(() => setTimeout(next));
 }
 
 /**
@@ -608,9 +643,11 @@ function buildPathHTML(file, index) {
     ? `<td class="col-resume"${isMedia ? ` data-resume-cell="${index}"` : ""}>${resumeValue}</td>`
     : "";
 
+  const isSelected = AppState.selection.has(index);
+
   return `
-    <tr id="addPath${index}" data-index="${index}">
-      <td class="col-checkbox"><input type="checkbox" class="path-checkbox" data-index="${index}"></td>
+    <tr id="addPath${index}" data-index="${index}"${isSelected ? ` class="selected"` : ""}>
+      <td class="col-checkbox"><input type="checkbox" class="path-checkbox" data-index="${index}"${isSelected ? " checked" : ""}></td>
       <td class="path col-icon">${getPathSvg(file.path_type)}</td>
       <td class="path col-name">
         <a href="${url}" class="${videoClass.trim()}" data-path="${url}" ${isDir ? "" : `target="_blank" rel="noopener noreferrer"`}>${encodedName}${mobileResumeSuffix}</a>
@@ -1019,29 +1056,28 @@ function logout() {
 }
 
 function setupDownloadWithToken() {
-  document.querySelectorAll("a.dlwt").forEach(link => {
-    link.addEventListener("click", async e => {
-      e.preventDefault();
-      try {
-        const el   = e.currentTarget || e.target;
-        const orig = el.getAttribute("href");
-        const tUrl = new URL(orig);
-        tUrl.searchParams.set("tokengen", "");
-        const res = await fetch(tUrl);
-        if (!res.ok) throw new Error("Failed to fetch token");
-        const token = await res.text();
-        const dUrl  = new URL(orig);
-        dUrl.searchParams.set("token", token);
-        const a = document.createElement("a");
-        a.href = dUrl.toString();
-        a.download = "";
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-      } catch (err) {
-        alert(`Failed to download, ${err.message}`);
-      }
-    });
+  document.addEventListener("click", async e => {
+    const link = e.target.closest("a.dlwt");
+    if (!link) return;
+    e.preventDefault();
+    try {
+      const orig = link.getAttribute("href");
+      const tUrl = new URL(orig);
+      tUrl.searchParams.set("tokengen", "");
+      const res = await fetch(tUrl);
+      if (!res.ok) throw new Error("Failed to fetch token");
+      const token = await res.text();
+      const dUrl  = new URL(orig);
+      dUrl.searchParams.set("token", token);
+      const a = document.createElement("a");
+      a.href = dUrl.toString();
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } catch (err) {
+      alert(`Failed to download, ${err.message}`);
+    }
   });
 }
 
@@ -1280,12 +1316,17 @@ function setRowResumeValue(index, resumeSeconds) {
  */
 async function refreshResumePositions() {
   const d = AppState.data;
+  const askedAt = Date.now();
   if (!d?.playback_resume_enabled || d.kind !== "Index") return false;
   if (!Array.isArray(d.paths) || !d.paths.some(isMediaItem)) return false;
 
   let listing;
   try {
-    const res = await fetch(buildDirectoryListingUrl(""));
+    const url = new URL(buildDirectoryListingUrl(""));
+    // The rows of a search are not those of the folder
+    const query = new URL(location.href).searchParams.get("q");
+    if (query) url.searchParams.set("q", query);
+    const res = await fetch(url.toString());
     if (!res.ok) return false;
     listing = await res.json();
   } catch {
@@ -1304,12 +1345,46 @@ async function refreshResumePositions() {
   let repainted = false;
   d.paths.forEach((file, index) => {
     if (!isMediaItem(file) || !positions.has(file.name)) return;
+    if (resumeNews.get(index) > askedAt - RESUME_NEWS_FRESH_MS) return;
     const position = positions.get(file.name);
     if (file.resume_position === position) return;
     setRowResumeValue(index, position);
     repainted = true;
   });
   return repainted;
+}
+
+/** When another tab last announced the position of a row, by row index. */
+const resumeNews = new Map();
+// A player closing announces its position while still sending it: a listing
+// asked for in the meantime may carry the one before
+const RESUME_NEWS_FRESH_MS = 5000;
+
+/**
+ * Tells the listings open in other tabs of a position the server was sent.
+ * @param {string} url  of the media
+ * @param {number|null} position  null once cleared
+ */
+function announceResumePosition(url, position) {
+  const { pathname } = new URL(url, location.href);
+  // The time makes every value different: an equal one raises no event
+  storageSet(localStorage, RESUME_NEWS_KEY, JSON.stringify({ pathname, position, at: Date.now() }));
+}
+
+/** @returns {(event: StorageEvent) => void} paints what other tabs announce */
+function resumeNewsPainter() {
+  let rows = null;
+  return event => {
+    if (event.key !== RESUME_NEWS_KEY || !event.newValue) return;
+    let news;
+    try { news = JSON.parse(event.newValue); } catch { return; }
+    rows ??= new Map(AppState.data.paths.flatMap((file, index) =>
+      isMediaItem(file) ? [[new URL(buildMediaUrl(file.name)).pathname, index]] : []));
+    const index = rows.get(news?.pathname);
+    if (index === undefined) return;
+    resumeNews.set(index, Date.now());
+    setRowResumeValue(index, Number.isFinite(news.position) ? Math.floor(news.position) : undefined);
+  };
 }
 
 /**
@@ -1320,7 +1395,8 @@ async function refreshResumePositions() {
  * Both `visibilitychange` and `focus` fire on the way back, and a hidden tab can
  * fire either again, so the refresh is rate-limited rather than debounced: a
  * returning tab updates immediately, and rapid alt-tabbing cannot re-list the
- * directory more than once per interval.
+ * directory more than once per interval. What this browser plays does not wait
+ * for that: the player announces every position it saves.
  */
 function setupResumePositionSync() {
   if (!AppState.data?.playback_resume_enabled || AppState.data.kind !== "Index") return;
@@ -1329,17 +1405,31 @@ function setupResumePositionSync() {
   // whenever the clock is still near zero.
   let lastRun = null;
   const MIN_INTERVAL_MS = 30000;
+  // Searching slow storage takes much longer than reading a folder, and is
+  // repeated less often in proportion
+  const INTERVAL_PER_MS = 30;
+  let interval = MIN_INTERVAL_MS;
 
   const sync = () => {
     if (document.hidden) return;
     const now = Date.now();
-    if (lastRun !== null && now - lastRun < MIN_INTERVAL_MS) return;
+    if (lastRun !== null && now - lastRun < interval) return;
     lastRun = now;
-    void refreshResumePositions();
+    interval = Infinity;
+    void refreshResumePositions().then(() => {
+      interval = Math.max(MIN_INTERVAL_MS, (Date.now() - now) * INTERVAL_PER_MS);
+    });
   };
 
   document.addEventListener("visibilitychange", sync);
   window.addEventListener("focus", sync);
+  window.addEventListener("storage", resumeNewsPainter());
+
+  // Back from a player opened in this same tab: the page is the one left, kept
+  // by the browser or taken from its cache.
+  const refresh = () => { lastRun = null; sync(); };
+  window.addEventListener("pageshow", event => { if (event.persisted) refresh(); });
+  if (navigationType() === "back_forward") refresh();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1350,9 +1440,7 @@ function setupMultiSelection() {
   const $all = document.getElementById("select-all-checkbox");
   if ($all) $all.addEventListener("change", onSelectAll);
 
-  document.querySelectorAll(".path-checkbox").forEach($cb => {
-    $cb.addEventListener("change", onCheckboxChange);
-  });
+  UI.pathsTbody.addEventListener("change", onCheckboxChange);
 
   UI.selBtnDownload.addEventListener("click", e => { e.preventDefault(); downloadSelectedAsZip(); });
   UI.selBtnMove.addEventListener("click",     e => { e.preventDefault(); moveSelected(); });
@@ -1364,24 +1452,25 @@ function setupMultiSelection() {
 
 function onSelectAll(e) {
   const checked = e.target.checked;
-  document.querySelectorAll(".path-checkbox").forEach($cb => {
+  AppState.selection.clear();
+  if (checked) {
+    AppState.data.paths.forEach((file, index) => { if (file) AppState.selection.add(index); });
+  }
+  UI.pathsTbody.querySelectorAll(".path-checkbox").forEach($cb => {
     $cb.checked = checked;
-    const idx = parseInt($cb.dataset.index);
-    const row = document.querySelector(`tr[data-index="${idx}"]`);
-    if (checked) { AppState.selection.add(idx); row?.classList.add("selected"); }
-    else         { AppState.selection.delete(idx); row?.classList.remove("selected"); }
+    $cb.closest("tr").classList.toggle("selected", checked);
   });
   updateSelectionUI();
 }
 
 function onCheckboxChange(e) {
   const idx = parseInt(e.target.dataset.index);
-  const row = document.querySelector(`tr[data-index="${idx}"]`);
-  if (e.target.checked) { AppState.selection.add(idx); row?.classList.add("selected"); }
-  else                  { AppState.selection.delete(idx); row?.classList.remove("selected"); }
+  if (e.target.checked) AppState.selection.add(idx);
+  else                  AppState.selection.delete(idx);
+  e.target.closest("tr").classList.toggle("selected", e.target.checked);
 
-  const $all   = document.getElementById("select-all-checkbox");
-  const total  = document.querySelectorAll(".path-checkbox").length;
+  const $all  = document.getElementById("select-all-checkbox");
+  const total = AppState.data.paths.filter(Boolean).length;
   if ($all) $all.checked = AppState.selection.size === total;
 
   updateSelectionUI();
@@ -2645,6 +2734,9 @@ function superviseMedia(media, getUrl, onUnplayable = () => false) {
   };
 }
 
+/** Where each media element was last sent by the page, not by the user. */
+const ownSeeks = new WeakMap();
+
 /**
  * Seeks a media element which has just loaded. Safari on iOS may drop a seek
  * made before it has data, so it is repeated if playback is still at the start
@@ -2653,6 +2745,7 @@ function superviseMedia(media, getUrl, onUnplayable = () => false) {
  * @param {number} position
  */
 function seekLoadedMedia(media, position) {
+  ownSeeks.set(media, position);
   media.currentTime = position;
   if (media.readyState >= 3) return;
   const source = media.src;
@@ -2930,7 +3023,11 @@ function setupResilientAudioPlayer() {
   const audio = document.getElementById("resilientAudio");
   if (!audio) return;
   const audioUrl = audio.src.split("?")[0];
-  superviseMedia(audio, () => audioUrl);
+  const player = superviseMedia(audio, () => audioUrl);
+  const resumeUrl = new URL(audioUrl).pathname;
+  const saver = trackResumePosition(audio, player, () => resumeUrl);
+  saver.restore();
+  audio.addEventListener("ended", saver.clear);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2951,21 +3048,28 @@ function trackResumePosition(media, player, getUrl, { canSave = () => true, onSa
   // Nothing is sent again for a position the server already has
   let lastSaved = "";
   let inFlight = Promise.resolve();
+  // Set until the server has told the position saved for the current media:
+  // saving before that would replace it with the start of the file
+  let restoring = null;
   const keyOf = position => `${getUrl()}@${position}`;
 
   const save = (leaving = false) => {
     const position = media.currentTime;
     if (!enabled || !(position > 0) || media.ended || player.recovering() || !canSave()) return;
+    if (restoring?.isCurrent()) return;
     const key = keyOf(position);
     if (key === lastSaved) return;
     lastSaved = key;
     onSave();
+    const url = getUrl();
     if (leaving) {
-      sendResumeBeacon(getUrl(), position, media.duration);
+      sendResumeBeacon(url, position, media.duration);
+      announceResumePosition(url, position);
       return;
     }
-    inFlight = saveResumePosition(getUrl(), position, media.duration).then(saved => {
-      if (!saved && lastSaved === key) lastSaved = "";
+    inFlight = saveResumePosition(url, position, media.duration).then(saved => {
+      if (saved) announceResumePosition(url, position);
+      else if (lastSaved === key) lastSaved = "";
     });
   };
 
@@ -2979,11 +3083,15 @@ function trackResumePosition(media, player, getUrl, { canSave = () => true, onSa
   }
 
   return {
+    /** Saves the position now, before another media takes the element. */
+    save: () => save(),
     /** Forgets the saved position, after any save still on its way. */
     clear() {
       if (!enabled) return;
       const url = getUrl();
-      inFlight.then(() => clearResumePosition(url));
+      inFlight.then(() => clearResumePosition(url)).then(cleared => {
+        if (cleared) announceResumePosition(url, null);
+      });
     },
     /** @param {() => boolean} [isCurrent] false once another media was loaded */
     restore(isCurrent = () => true) {
@@ -2991,11 +3099,27 @@ function trackResumePosition(media, player, getUrl, { canSave = () => true, onSa
       // Nothing seeks before the saved position is applied except the user, and
       // a position the user has picked is not to be replaced by the saved one.
       let userSeeked = false;
-      media.addEventListener("seeking", () => { userSeeked = true; }, { once: true });
+      const url = getUrl();
+      const waiting = restoring = { isCurrent };
+      const settle = () => { if (restoring === waiting) restoring = null; };
+      const onSeeking = () => {
+        // A reconnection seeks too, back to where it had got
+        if (Math.abs(ownSeeks.get(media) - media.currentTime) < 0.1) return;
+        media.removeEventListener("seeking", onSeeking);
+        userSeeked = true;
+        settle();
+      };
+      media.addEventListener("seeking", onSeeking);
 
-      loadResumePosition(getUrl()).then(resumeData => {
+      const ask = () => loadResumePosition(url).then(resumeData => {
+        if (userSeeked || !isCurrent()) return;
+        if (resumeData === undefined) {
+          setTimeout(() => { if (!userSeeked && isCurrent()) ask(); }, RESUME_RETRY_MS);
+          return;
+        }
+        settle();
         const position = resumeData ? resumeData.position - RESUME_REWIND_SECONDS : 0;
-        if (!(position > 0) || userSeeked || !isCurrent()) return;
+        if (!(position > 0)) return;
         player.startAt(position);
         const apply = () => {
           media.removeEventListener("loadedmetadata", apply);
@@ -3015,12 +3139,15 @@ function trackResumePosition(media, player, getUrl, { canSave = () => true, onSa
           media.addEventListener("canplay", apply);
         }
       });
+      ask();
     },
   };
 }
 
 // How far before the saved position playback resumes
 const RESUME_REWIND_SECONDS = 10;
+// How long after a failed request the saved position is asked for again
+const RESUME_RETRY_MS = 3000;
 
 /**
  * Wires the volume boost buttons of a player. The gain is remembered per file.
@@ -3099,20 +3226,27 @@ async function saveResumePosition(videoPath, position, duration) {
   }
 }
 
+/**
+ * @returns {Promise<{position: number}|null|undefined>} null when the server
+ *   has none, undefined when it could not be asked
+ */
 async function loadResumePosition(videoPath) {
   try {
     const res = await fetch(`${videoPath}?resume-get`);
     if (res.ok) return await res.json();
-    return null;
+    return res.status < 500 ? null : undefined;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
+/** @returns {Promise<boolean>} whether the server has forgotten the position */
 async function clearResumePosition(videoPath) {
   try {
-    await fetch(`${videoPath}?resume-clear`, { method: "GET" });
-  } catch {}
+    return (await fetch(`${videoPath}?resume-clear`, { method: "GET" })).ok;
+  } catch {
+    return false;
+  }
 }
 
 // Unload-safe resume save. sendBeacon issues a POST, which the server's
@@ -3580,6 +3714,7 @@ function setupPlaylistPlayer(currentUrl) {
   }
 
   function playTrack(index) {
+    saver.save();
     loadFile(index);
     video.play().catch(() => {});
   }

@@ -151,9 +151,11 @@ func identityForHead(r *http.Request) {
 // It refuses the requests which would delete or replace contents when
 // --webui-allow-delete is off, serves the tokens for downloads, the
 // directory, edit and view pages and the operations of browsers,
-// sandboxes the files which can run scripts and has browsers revalidate
-// the files they cache. Everything else is passed to next.
+// sandboxes the files which can run scripts, has browsers revalidate the
+// files they cache and keeps the playback positions with the files moved.
+// Everything else is passed to next.
 func (u *UI) Handler(next http.Handler) http.Handler {
+	next = u.followResume(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u.refuseDelete(w, r) {
 			return

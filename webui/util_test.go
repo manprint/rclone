@@ -1,8 +1,12 @@
 package webui
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,4 +77,39 @@ func TestErrStatus(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, errStatus(vfs.EPERM))
 	assert.Equal(t, http.StatusForbidden, errStatus(vfs.EROFS))
 	assert.Equal(t, http.StatusInternalServerError, errStatus(errors.New("boom")))
+}
+
+// TestAcceptsGzip checks which Accept-Encoding headers ask for gzip
+func TestAcceptsGzip(t *testing.T) {
+	for header, want := range map[string]bool{
+		"":                      false,
+		"identity":              false,
+		"br, zstd":              false,
+		"gzip":                  true,
+		"GZIP":                  true,
+		"br;q=1.0, gzip;q=0.8":  true,
+		"deflate , gzip ; q=1":  true,
+		"gzip;q=0":              false,
+		"gzip; q=0.0, identity": false,
+		"notgzip":               false,
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("Accept-Encoding", header)
+		assert.Equal(t, want, acceptsGzip(r), "%q", header)
+	}
+}
+
+// TestGzipData checks only the data which gets smaller is compressed
+func TestGzipData(t *testing.T) {
+	assert.Nil(t, gzipData(bytes.Repeat([]byte("a"), minGzipSize-1), gzip.BestSpeed), "too small")
+	random := make([]byte, 2*minGzipSize)
+	_, _ = rand.Read(random)
+	assert.Nil(t, gzipData(random, gzip.BestSpeed), "gets no smaller")
+
+	data := bytes.Repeat([]byte("a"), minGzipSize)
+	zr, err := gzip.NewReader(bytes.NewReader(gzipData(data, gzip.BestSpeed)))
+	require.NoError(t, err)
+	got, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
 }

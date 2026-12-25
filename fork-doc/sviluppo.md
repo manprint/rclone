@@ -19,10 +19,10 @@ d'uso è in [uso.md](uso.md), la build in [build.md](build.md), la CI in [ci-e-r
 | `webui/write.go` | Scritture dei browser: `CHECKAUTH`, `LOGOUT`, `PUT`, `PATCH` append, guardia del `MOVE`; rifiuti di `--webui-allow-delete=false` per tutti i client |
 | `webui/zip.go` | Scarico come zip di una cartella o di una selezione |
 | `webui/search.go` | Ricerca ricorsiva (`?q`) e statistiche di spazio (`?disk-stats`) |
-| `webui/resume.go` | Posizioni di riproduzione (`?resume-get`, `?resume-save`, `?resume-clear`) |
+| `webui/resume.go` | Posizioni di riproduzione (`?resume-get`, `?resume-save`, `?resume-clear`), che seguono i file con `MOVE` e `DELETE` di tutti i client (`followResume`) |
 | `webui/token.go` | Chiavi derivate dal segreto, token di download (`?tokengen`, `?token`) |
 | `webui/public.go` | Link pubblici `@public` |
-| `webui/util.go` | Funzioni comuni: intestazione `Origin`, utente, percorsi di destinazione, errori e loro codice HTTP |
+| `webui/util.go` | Funzioni comuni: intestazione `Origin`, utente, percorsi di destinazione, gzip, errori e loro codice HTTP |
 | `webui/lookup.go` | Stat ed elenchi della VFS condivisi tra richieste contemporanee e abbandonati quando la richiesta finisce |
 | `webui/assets/` | Asset di superdufs, byte per byte, e `SOURCE` (provenienza) |
 | `webui/overlay/overlay.js` | Le sole correzioni JavaScript del fork, caricate dopo `index.js` |

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs"
 )
@@ -49,6 +50,9 @@ const (
 	resumeClearFailBody  = `{"error":"Failed to clear position"}`
 	resumeInvalidPosText = "Invalid position value"
 )
+
+// errCorruptRecord is the error of loading a record which can't be parsed
+var errCorruptRecord = errors.New("corrupt resume record")
 
 // isMedia reports whether the file name has the extension of a media file
 func isMedia(name string) bool {
@@ -112,7 +116,7 @@ func isResumeKey(name string) bool {
 }
 
 // load returns the record stored under key. The error satisfies
-// os.ErrNotExist if there is none.
+// os.ErrNotExist if there is none and errCorruptRecord if it can't be parsed.
 func (s *resumeStore) load(key string) (*resumeRecord, error) {
 	s.files.RLock()
 	data, err := os.ReadFile(filepath.Join(s.dir, key))
@@ -122,7 +126,7 @@ func (s *resumeStore) load(key string) (*resumeRecord, error) {
 	}
 	var rec resumeRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, fmt.Errorf("corrupt resume record %q: %w", key, err)
+		return nil, fmt.Errorf("%w %q: %w", errCorruptRecord, key, err)
 	}
 	return &rec, nil
 }
@@ -168,6 +172,95 @@ func (s *resumeStore) clear(key string) error {
 		return err
 	}
 	return nil
+}
+
+// below returns the records of the files below the directory remote in the
+// Fs described by configString, by key. Those which can't be read are left
+// out.
+func (s *resumeStore) below(configString, remote string) (map[string]*resumeRecord, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	prefix := strings.TrimSuffix("/"+remote, "/") + "/"
+	records := map[string]*resumeRecord{}
+	for _, entry := range entries {
+		key := entry.Name()
+		if entry.IsDir() || !isResumeKey(key) {
+			continue
+		}
+		rec, err := s.load(key)
+		if err != nil || !strings.HasPrefix(rec.FilePath, prefix) {
+			continue
+		}
+		// The store may hold the records of other remotes too
+		if resumeKey(configString, rec.FilePath[1:]) == key {
+			records[key] = rec
+		}
+	}
+	return records, nil
+}
+
+// forget removes the record of the file remote in the Fs described by
+// configString, or if isDir is set those of the files below it. It isn't an
+// error if there is none.
+func (s *resumeStore) forget(configString, remote string, isDir bool) error {
+	if !isDir {
+		return s.clear(resumeKey(configString, remote))
+	}
+	records, err := s.below(configString, remote)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for key := range records {
+		errs = append(errs, s.clear(key))
+	}
+	return errors.Join(errs...)
+}
+
+// follow makes the record of the file from, or if isDir is set those of
+// the files below it, the ones of to, in the Fs described by configString.
+//
+// A file without a record leaves the one of to, as an upload to it does. A
+// directory leaves none of those below to.
+func (s *resumeStore) follow(configString, from, to string, isDir bool) error {
+	if from == to {
+		return nil
+	}
+	if !isDir {
+		key := resumeKey(configString, from)
+		rec, err := s.load(key)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return s.rekey(configString, key, rec, to)
+	}
+	if err := s.forget(configString, to, true); err != nil {
+		return err
+	}
+	records, err := s.below(configString, from)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for key, rec := range records {
+		rel := strings.TrimPrefix(rec.FilePath, "/"+from)
+		errs = append(errs, s.rekey(configString, key, rec, to+rel))
+	}
+	return errors.Join(errs...)
+}
+
+// rekey makes rec, stored under key, the record of the file to
+func (s *resumeStore) rekey(configString, key string, rec *resumeRecord, to string) error {
+	rec.FilePath = "/" + to
+	if err := s.save(resumeKey(configString, to), rec); err != nil {
+		return err
+	}
+	return s.clear(key)
 }
 
 // cleanupDue reports whether a cleanup is due at now and if so records
@@ -320,6 +413,11 @@ func (u *UI) resumeGet(w http.ResponseWriter, r *http.Request, remote, key strin
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		resumeReply(w, r, http.StatusNotFound, resumeNotFoundBody)
+	case errors.Is(err, errCorruptRecord):
+		// The player takes an error of the server as temporary: it would
+		// keep asking, and save nothing to replace the record meanwhile
+		fs.Errorf(remote, "webui: ignoring playback position: %v", err)
+		resumeReply(w, r, http.StatusNotFound, resumeNotFoundBody)
 	case err != nil:
 		fs.Errorf(remote, "webui: failed to load playback position: %v", err)
 		resumeReply(w, r, http.StatusInternalServerError, resumeLoadFailBody)
@@ -371,4 +469,46 @@ func (u *UI) resumeSave(w http.ResponseWriter, r *http.Request, VFS *vfs.VFS, re
 	}
 	u.resume.saved()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// followResume returns next wrapped so that the playback positions follow
+// the files which a MOVE renames, and go with those which a DELETE removes
+//
+// This applies to the requests of all clients. The positions of files
+// which are changed on the remote by other means stay until they are
+// cleaned up.
+func (u *UI) followResume(next http.Handler) http.Handler {
+	if u.resume == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete && r.Method != "MOVE" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		remote := remoteFromPath(r.URL.Path)
+		VFS, err := u.cfg.GetVFS(r.Context())
+		var node vfs.Node
+		if err == nil {
+			node, err = u.lookups.stat(r.Context(), VFS, remote)
+		}
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		if ww.Status()/100 != 2 {
+			return
+		}
+		configString := fs.ConfigString(VFS.Fs())
+		if r.Method == http.MethodDelete {
+			err = u.resume.forget(configString, remote, node.IsDir())
+		} else if dst, ok := u.destRemote(r); ok {
+			err = u.resume.follow(configString, remote, dst, node.IsDir())
+		}
+		if err != nil {
+			fs.Errorf(remote, "webui: failed to update playback positions: %v", err)
+		}
+	})
 }

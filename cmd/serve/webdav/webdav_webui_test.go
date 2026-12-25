@@ -7,9 +7,11 @@ package webdav
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1539,6 +1541,166 @@ func TestWebUIResumeEndpoints(t *testing.T) {
 		resp, _ := doRequest(t, "GET", url+"v.mp4?resume-get", nil)
 		assert.Equal(t, http.StatusOK, resp.StatusCode, "the file, as for upstream")
 		assert.Empty(t, resp.Header.Get("Cache-Control"))
+	})
+}
+
+// TestWebUIResumeCorrupt checks an unreadable position counts as none, as
+// the player saves nothing until it is told whether there is one
+func TestWebUIResumeCorrupt(t *testing.T) {
+	dir, resumeDir := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "v.mp4"), []byte("data"), 0666))
+	url := startWebUIDir(t, dir, nil, func(o *webui.Options) {
+		o.Resume = true
+		o.ResumeDir = resumeDir
+	}, nil)
+	resp, _ := doRequest(t, "GET", url+"v.mp4?resume-save=5", nil)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	records, err := filepath.Glob(filepath.Join(resumeDir, "*.json"))
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	require.NoError(t, os.WriteFile(records[0], nil, 0600))
+
+	resp, body := doRequest(t, "GET", url+"v.mp4?resume-get", nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	assert.Equal(t, `{"error":"No resume position found"}`, body)
+
+	resp, _ = doRequest(t, "GET", url+"v.mp4?resume-save=6", nil)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	resp, _ = doRequest(t, "GET", url+"v.mp4?resume-get", nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+// TestWebUIResumeFollows checks the playback positions go with the files
+// moved or deleted through the server, by browsers and other clients
+func TestWebUIResumeFollows(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		baseURL string
+		header  map[string]string
+	}{
+		{name: "Browser", header: withOrigin(nil)},
+		{name: "Client", header: map[string]string{"Overwrite": "T"}},
+		{name: "BaseURL", baseURL: "/pfx", header: withOrigin(nil)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			url := startWebUIDir(t, dir, func(opt *Options) { opt.HTTP.BaseURL = test.baseURL }, func(o *webui.Options) {
+				o.Resume = true
+				o.ResumeDir = t.TempDir()
+			}, cacheWritesOpt(t))
+			put := func(name string) {
+				resp, _ := send(t, "PUT", url+name, "data", withOrigin(nil))
+				require.Equal(t, http.StatusCreated, resp.StatusCode, name)
+			}
+			save := func(name string, position int) {
+				put(name)
+				resp, _ := doRequest(t, "GET", fmt.Sprintf("%s%s?resume-save=%d", url, name, position), nil)
+				require.Equal(t, http.StatusNoContent, resp.StatusCode, name)
+			}
+			// position returns the saved position of name, or -1
+			position := func(name string) float64 {
+				resp, body := doRequest(t, "GET", url+name+"?resume-get", nil)
+				if resp.StatusCode == http.StatusNotFound {
+					return -1
+				}
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				var rec resumeRecord
+				require.NoError(t, json.Unmarshal([]byte(body), &rec))
+				assert.Equal(t, "/"+name, rec.FilePath)
+				return rec.Position
+			}
+			change := func(want int, method, name, dest string, header map[string]string) {
+				t.Helper()
+				if dest != "" {
+					header = mergeHeaders(header, map[string]string{"Destination": url + dest})
+				}
+				resp, _ := send(t, method, url+name, "", header)
+				require.Equal(t, want, resp.StatusCode)
+			}
+
+			save("a.mp4", 10)
+			change(http.StatusCreated, "MOVE", "a.mp4", "b%20%231.mp4", test.header)
+			resp, body := doRequest(t, "GET", url+"b%20%231.mp4?resume-get", nil)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Contains(t, body, `"file_path":"/b #1.mp4"`)
+			put("a.mp4")
+			assert.Equal(t, -1.0, position("a.mp4"), "a new file with the old name")
+
+			save("films/x.mp4", 20)
+			save("films/sub/y.mkv", 30)
+			save("films2/z.mp4", 40)
+			change(http.StatusCreated, "MOVE", "films", "archive", test.header)
+			assert.Equal(t, 20.0, position("archive/x.mp4"))
+			assert.Equal(t, 30.0, position("archive/sub/y.mkv"))
+			assert.Equal(t, 40.0, position("films2/z.mp4"), "not in the directory moved")
+			assert.Equal(t, -1.0, position("films/x.mp4"))
+
+			change(http.StatusPreconditionFailed, "MOVE", "films2/z.mp4", "archive/x.mp4", map[string]string{"Overwrite": "F"})
+			assert.Equal(t, 40.0, position("films2/z.mp4"), "the move was refused")
+			assert.Equal(t, 20.0, position("archive/x.mp4"))
+			change(http.StatusNoContent, "MOVE", "films2/z.mp4", "archive/x.mp4", test.header)
+			assert.Equal(t, 40.0, position("archive/x.mp4"), "the one of the file which took its place")
+
+			change(http.StatusNoContent, "DELETE", "archive/x.mp4", "", test.header)
+			put("archive/x.mp4")
+			assert.Equal(t, -1.0, position("archive/x.mp4"))
+			change(http.StatusNoContent, "DELETE", "archive", "", test.header)
+			put("archive/sub/y.mkv")
+			assert.Equal(t, -1.0, position("archive/sub/y.mkv"))
+		})
+	}
+}
+
+// TestWebUICompression checks the pages, the listings and the assets are
+// compressed for the clients which accept it
+func TestWebUICompression(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "small"), 0777))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "big"), 0777))
+	for i := range 100 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "big", fmt.Sprintf("file%03d.txt", i)), nil, 0666))
+	}
+	mutate, uiMutate := publicSetup("/")
+	url := startWebUIDir(t, dir, mutate, uiMutate, nil)
+	auth := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(testUser+":"+testPass))}
+	public := url + "@public/" + tokensFor(t, url, auth)["big"] + "/big/"
+
+	for _, test := range []struct {
+		name   string
+		url    string
+		header map[string]string
+	}{
+		{"Page", url + "big/", mergeHeaders(browserHeaders, auth)},
+		{"JSON", url + "big/?json", auth},
+		{"PublicPage", public, browserHeaders},
+		{"PublicJSON", public + "?json", nil},
+		{"Asset", url + webui.AssetsPrefix() + "index.js", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resp, plain := doRequest(t, "GET", test.url, mergeHeaders(test.header, map[string]string{"Accept-Encoding": "identity"}))
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Content-Encoding"))
+			assert.Contains(t, resp.Header.Values("Vary"), "Accept-Encoding")
+
+			resp, packed := doRequest(t, "GET", test.url, mergeHeaders(test.header, map[string]string{"Accept-Encoding": "gzip, br"}))
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, []string{"gzip"}, resp.Header.Values("Content-Encoding"))
+			assert.Contains(t, resp.Header.Values("Vary"), "Accept-Encoding")
+			assert.Equal(t, int64(len(packed)), resp.ContentLength)
+			assert.Less(t, len(packed), len(plain)/2)
+			zr, err := gzip.NewReader(strings.NewReader(packed))
+			require.NoError(t, err)
+			unpacked, err := io.ReadAll(zr)
+			require.NoError(t, err)
+			assert.Equal(t, plain, string(unpacked))
+		})
+	}
+
+	t.Run("Small", func(t *testing.T) {
+		resp, body := doRequest(t, "GET", url+"small/?json", mergeHeaders(auth, map[string]string{"Accept-Encoding": "gzip"}))
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Content-Encoding"))
+		assert.True(t, jsonData(t, body).DirExists)
 	})
 }
 
